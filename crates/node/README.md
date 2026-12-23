@@ -5,6 +5,9 @@ helps others connect. Not independently audited.
 
 ## Start
 
+Download it from [Releases](https://github.com/Frith-coin/frith-node/releases), unpack it and keep the
+files together.
+
 Open `frith-node.exe` on Windows, or run `./frith-node` on Linux. That's all. It finds the network
 through Tor, without a server address or an open port.
 

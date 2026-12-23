@@ -52,7 +52,7 @@ audited.
 
 ## Programs
 
-For Windows and Linux.
+For Windows and Linux. Each one has its downloads on the Releases page of its own repository.
 
 | Program | What it is for |
 |---|---|
