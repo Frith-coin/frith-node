@@ -1,0 +1,6 @@
+[workspace]
+members = ["crates/shield", "crates/randomx", "crates/autolykos", "crates/argon", "crates/gpu", "crates/core", "crates/node"]
+resolver = "2"
+
+[profile.release]
+overflow-checks = true

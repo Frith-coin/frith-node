@@ -1,0 +1,13 @@
+[package]
+name = "frith-gpu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+description = "Graphics-card miner for the Autolykos v2 lane"
+
+[dependencies]
+frith-autolykos = { path = "../autolykos" }
+wgpu = { version = "=31.0.1", default-features = false, features = ["std", "dx12", "metal", "vulkan", "wgsl"] }
+pollster = "=1.0.3"

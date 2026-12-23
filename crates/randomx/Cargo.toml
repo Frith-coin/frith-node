@@ -1,0 +1,13 @@
+[package]
+name = "frith-randomx"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT AND BSD-3-Clause"
+publish = false
+description = "RandomX proof of work, version 1, written in Rust"
+
+[dependencies]
+aes = { version = "=0.9.4", features = ["hazmat"] }
+argon2 = "=0.5.3"
+blake2 = "=0.10.6"

@@ -1,0 +1,12 @@
+[package]
+name = "frith-argon"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+description = "Single-pass Argon2id for Frith's memory lane"
+
+[dependencies]
+argon2 = "=0.5.3"
+blake2 = "=0.10.6"
