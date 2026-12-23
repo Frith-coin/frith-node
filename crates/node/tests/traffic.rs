@@ -362,13 +362,12 @@ async fn worker_traffic(bits: u32, time: Duration) -> (usize, usize, usize) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workers_traffic_does_not_show_its_speed() {
     let time = Duration::from_secs(8);
-    let mut rates = vec![];
-    for (miner, bits) in [("slow", 26), ("fast", 11)] {
-        let (up, down, shares) = worker_traffic(bits, time).await;
+    // Both at once, so that a busy computer delays them alike.
+    let (slow, fast) = tokio::join!(worker_traffic(26, time), worker_traffic(11, time));
+    let [slow, fast] = [("slow", slow), ("fast", fast)].map(|(miner, (up, down, shares))| {
         println!("{miner} miner: {shares} shares, {up} bytes sent, {down} received");
-        rates.push((up as f64, down as f64, shares));
-    }
-    let (slow, fast) = (rates[0], rates[1]);
+        (up as f64, down as f64, shares)
+    });
     assert!(fast.2 > 20 * slow.2.max(1), "the miners should differ");
     assert!((fast.0 / slow.0 - 1.0).abs() < 0.1);
     assert!((fast.1 / slow.1 - 1.0).abs() < 0.1);
