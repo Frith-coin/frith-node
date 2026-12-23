@@ -21,14 +21,14 @@ can afford to lose.
 - **No one in the middle.** There is no company, no master key and no secret setup. Anyone can
   check that no coins were made out of nothing.
 - **Nothing to set up.** Programs find each other inside Tor. You type no server address and open
-  no port, also on shared home and mobile connections.
+  no port, also on shared home and mobile connections. [More](#how-your-connection-is-hidden)
 - **Mine with the computer you have.** Processors and graphics cards each have their own kind of
   mining, and the difficulty keeps one from crowding out the others.
 - **36 words are your backup.** They bring your coins back on any computer.
 - **A wallet that looks out for you.** It shows each payment before sending and warns about
-  addresses made to look like one you know.
+  addresses made to look like one you know. [More](#protection-against-scams-and-mistakes)
 - **Works with exchanges.** A separate exchange wallet shows the sender to the exchange you pay,
-  and to nobody else.
+  and to nobody else. [More](#how-exchanges-work-with-frith)
 
 ## How a payment works
 
@@ -51,6 +51,87 @@ can afford to lose.
 | The exchange you pay | your exchange wallet | yes | yes |
 | Nodes and miners | no | no | no |
 | Anyone reading the chain | no | no | no |
+
+## How your connection is hidden
+
+A payment is protected three times on its way.
+
+1. **Tor hides where it comes from.** Everything goes through several relays run by volunteers. Each
+   one knows only the relay before it and the one after it. Nodes live inside Tor too, so nobody
+   learns your internet address, and you don't learn theirs.
+2. **A second encryption inside Tor hides what is said.** Tor's own encryption is not safe against
+   quantum computers. So each connection makes a new secret key with ML-KEM-1024, encrypts every
+   message with AES-256-GCM, and checks the node's ML-DSA-87 signature to be sure it is the right one.
+   The key is used once. Stealing a node's permanent key later doesn't open old connections.
+3. **The payment itself is locked for the receiver.** Your wallet encrypts it before sending. The
+   nodes that pass it on can check it, but can't read it.
+
+Payments on their first path are all filled up to the same size. Your programs also send dummies of
+that size at random times, so your traffic doesn't easily show when you pay.
+
+**Where Tor is blocked,** the programs use bridges. A bridge is a Tor relay that is not on the public
+list, and the connection to it is disguised: as random data, a video call or a visit to a website.
+The programs try Tor directly first, because bridges can be slower, and switch by themselves after a
+minute. A bridge learns no more than any first relay, and everything inside stays encrypted. You can
+add bridges of your own, or use bridges only; the README of each program says how.
+
+| | What they can see |
+|---|---|
+| Your internet provider | that you use Tor, or a disguised connection if you use a bridge |
+| The first relay, or the bridge | your internet address, but not where your messages go |
+| The node you talk to | a sealed payment, but not your internet address |
+| The person you pay | the amount |
+
+## Protection against scams and mistakes
+
+A payment can't be undone, so the programs help before it is sent.
+
+| | What it does |
+|---|---|
+| Preview | Shows the address, amount and fee. Only the payment you saw can be sent |
+| Trial run | Checks the payment against every rule of the network before you confirm it |
+| First payment | Says when you have never paid an address, and how often you paid a known one |
+| Lookalikes | Warns when an address only resembles one you paid before |
+| Typing mistakes | Refuses a mistyped address |
+| Exchange notice | Says when an exchange will see who sent a payment |
+| Sharing | Shows which exchange will see what, before you share a wallet with it |
+| Network warnings | Warns when blocks are slow, a competing chain appears or you seem cut off |
+| Fake networks | Refuses programs of another network and follows the chain with the most work |
+| Pool check | The miner checks who a block pays, and the pool's fee, before it works on it |
+
+For shops, services and exchanges, `frith-sdk` adds:
+
+| | What it does |
+|---|---|
+| Confirm code | Every preview has a code, valid for ten minutes. Only this code sends the payment |
+| Limited keys | A program gets a key that only reads, or one that pays up to a limit |
+| Offline signing | The key that spends stays on a computer that is never online |
+| Separate addresses | Each payer gets an address of their own, and nobody can link them |
+| Web page block | Web pages open on the same computer can't send commands |
+
+Nobody can protect you once someone has your 36 words. No one from Frith will ever ask for them.
+
+## How exchanges work with Frith
+
+An exchange must know whose deposit it received. Frith tells it that, and nobody else.
+
+1. **Make an exchange wallet.** Tick "Exchange wallet" when you make a new wallet. It stays one for
+   good and can pay any exchange. An ordinary wallet can't pay an exchange, so you can't reveal
+   yours by mistake.
+2. **Move coins into it** from your ordinary wallet. This is a private payment like any other.
+3. **Pay the exchange.** It gives you an address that carries your customer number. The exchange sees
+   the amount, the number and which exchange wallet paid. Your ordinary wallet stays unknown to it,
+   and everyone else sees a payment like any other.
+4. **Withdraw** to any wallet you like. The exchange knows the address it paid, but can't see what you
+   do with the coins afterwards.
+
+The proof in every payment contains a seal that names the sending wallet. Only an exchange wallet
+hands over what opens it, and only to the exchange it pays. There is no master key that opens
+the others.
+
+An exchange may ask for more: to see all payments of your exchange wallet, or where the coins of a
+payment came from. Both need your consent, and neither lets it spend your coins.
+[For exchanges](docs/EXCHANGE_INTEGRATION.md) has the technical side.
 
 ## Programs
 

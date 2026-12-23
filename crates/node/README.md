@@ -54,14 +54,33 @@ on them, and still checks the work, the rewards and that no coin is spent twice.
 
 ## Where Tor is blocked
 
-If Tor can't be reached directly, the node tries the bridges in `bridges.txt` by itself. To use
-bridges of your own, add them to that file, one per line. Keep `lyrebird` beside the program,
-since it makes the connection look like something else.
+If Tor can't be reached within a minute, the node uses the bridges in `bridges.txt` by itself. A bridge
+is a Tor relay that is not on the public list. To use bridges of your own, add them to that file,
+one per line. Keep `lyrebird` beside the program, since it makes the connection look like
+something else.
+
+If using Tor could get you into trouble, don't let the program try the direct way at all. Start it
+from a terminal like this, and it uses bridges only:
+
+    set FRITH_TOR=bridges                 Windows, Command Prompt
+    frith-node.exe
+
+    FRITH_TOR=bridges ./frith-node        Linux
 
 ## Space
 
 The chain grows by up to 6.2 GB a day if every block is full. It is stored in
 `%APPDATA%\Frith\node` or `~/.frith/node`.
+
+## How it is protected
+
+The node accepts connections only through Tor and shows nobody your internet address. Inside Tor every
+connection is encrypted again with ML-KEM-1024 and AES-256-GCM, and the node proves who it is with
+ML-DSA-87. It refuses programs of another network. When many strangers connect at once, it asks each for a
+little work first.
+
+It takes commands only from programs on the same computer that hold one of its control keys. Web pages
+can't reach it.
 
 ## Warnings
 

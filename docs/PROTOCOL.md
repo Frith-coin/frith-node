@@ -110,9 +110,30 @@ a block. See [POOL_PROTOCOL.md](POOL_PROTOCOL.md).
 
 ## Network
 
-Nodes are Tor onion services and connect only to each other's onion addresses. Inside Tor,
-every connection is encrypted again: ML-KEM-1024 for the key, ML-DSA-87 to prove identity and
-AES-256-GCM for the messages. Where Tor is blocked, programs use Tor bridges.
+Nodes are Tor onion services and connect only to each other's onion addresses. Both sides build a
+path of relays and meet at a relay in the middle, so neither learns the other's internet address.
+
+**Encryption inside Tor.** Every connection is encrypted again, because Tor's own encryption is not
+safe against quantum computers:
+
+1. The caller sends a new ML-KEM-1024 public key.
+2. The node returns a ciphertext, which gives both the same secret.
+3. Both derive two AES-256-GCM keys from the secret and a hash of the exchange so far, one for each
+   direction. The hash includes the network's identity, so programs of another network fail here.
+4. The node signs that hash with ML-DSA-87. The caller hangs up if the signer is not the node it
+   meant to reach. It may sign too or stay anonymous, and both look the same from outside.
+5. Each message is encrypted under a counter. A changed, repeated or missing one ends the connection.
+
+The keys serve one connection, so a node's permanent key opens no recorded traffic.
+
+**Sizes.** A payment on its private path is filled up to 576 KiB. Every program also sends decoys of that
+size, one every five minutes on average, at random times.
+
+**Bridges.** A program tries Tor directly for a minute, then through the bridges in `bridges.txt`. If
+those were needed it starts with them for a week. The file in the data folder counts before the one
+beside the program. `lyrebird` provides the disguises obfs4, Snowflake, WebTunnel and meek. A
+bridge takes the place of the first relay: it sees the caller's internet address, but not the
+destination or the contents. `FRITH_TOR=bridges` uses bridges only, and `FRITH_TOR=direct` never does.
 
 A node keeps 8 connections it chose itself and takes up to 64 from others. Half of its own go to
 nodes it has known longest, which makes it hard to surround with false ones.
@@ -122,8 +143,7 @@ network file alone. Nodes take turns hosting them and tell visitors which nodes 
 seed server is needed.
 
 **Passing on payments.** A new payment first travels along one private path, then spreads to
-everyone, so the first node seen announcing it is not the payer. Nodes also send decoys of the
-same size.
+everyone, so the first node seen announcing it is not the payer.
 
 **Passing on blocks.** Peers already hold most payments, so a new block is sent as a short
 list and rebuilt on arrival. The list names each payment by a hash of all of it, with its proof
@@ -160,6 +180,25 @@ A node keeps 300 waiting payments. The wallet raises its fee by itself, up to 50
 minimum, and the sender can choose a higher one. A payment that finds the network full waits in
 the wallet and goes out when there is room. A waiting payment can be made again at twice its fee
 or more. Both spend the same coins, so the chain can take only one of them.
+
+## Protection against scams and mistakes
+
+| | How it works |
+|---|---|
+| Preview | A payment is built and shown before it is sent. The tool gives each preview a code, valid for 10 minutes, and only this code sends it. The wallet has a button instead |
+| Trial run | The finished payment passes every check a node makes before it is shown |
+| First payment | An encrypted record of paid addresses tells a new address from a known one |
+| Lookalikes | A new address whose visible start or end matches a paid one is named as a lookalike |
+| Address check | Every address has a checksum |
+| Exchange notice | The preview says when an exchange will learn who sent the payment |
+| Sharing | The wallet shows the exchange and what it will see before it makes the file |
+| Control keys | One key reads, one also pays within an optional limit of coins and hours, one does everything |
+| Offline signing | The computer that holds the spend key shows the payment again before it signs |
+| More addresses | Up to 256 for each ordinary wallet, which nobody can link |
+| Web pages | Commands need a control key over the encrypted connection. The Mesh API refuses requests from a web page |
+| Network warnings | Slow blocks, a competing chain, or a node that seems cut off |
+| Fake networks | The network's identity is in every connection and payment. A newcomer follows the most work and keeps looking for nodes until its newest block is under 30 minutes old |
+| Pools | A miner checks the payouts and the signed fee before it works on a block |
 
 ## Cryptography
 
