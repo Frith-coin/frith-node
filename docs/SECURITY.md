@@ -1,6 +1,6 @@
 # Security
 
-Frith has not been independently audited. Test coins have no value.
+Frith is new and has not been independently audited. Don't hold more than you can afford to lose.
 
 ## Known limits
 

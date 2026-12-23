@@ -61,8 +61,7 @@ since it makes the connection look like something else.
 ## Space
 
 The chain grows by up to 6.2 GB a day if every block is full. It is stored in
-`%APPDATA%\Frith\node` or `~/.frith/node`. On the test network it is `Frith-test\node` or
-`.frith-test/node`.
+`%APPDATA%\Frith\node` or `~/.frith/node`.
 
 ## Warnings
 

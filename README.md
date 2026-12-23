@@ -9,8 +9,8 @@ permission to use it.
 
 **[Read the white paper](docs/frith.pdf)**
 
-Frith is in testing. Test coins have no value, and the code has not been independently
-audited.
+The network is new, and the code has not been independently audited. Don't put in more than you
+can afford to lose.
 
 ## What it gives you
 

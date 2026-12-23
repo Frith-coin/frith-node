@@ -1,8 +1,8 @@
 # Exchange integration
 
-For exchanges, custodians and payment processors integrating Frith. Frith is in
-testing: coins have no value, and the software is not independently audited. `DIR` below is a
-node's data folder.
+For exchanges, custodians and payment processors integrating Frith. The
+network is new, and the software is not independently audited. `DIR` below is a node's data
+folder.
 
 ## What is different about Frith
 
@@ -27,7 +27,7 @@ node's data folder.
 
 - 1 FRI = 100,000,000 base units. JSON answers give amounts in base units, as integers.
 - Text commands take amounts in FRI with up to 8 decimals.
-- Minimum fee: 0.001 FRI per transaction (10 base units on a local test network). The
+- Minimum fee: 0.001 FRI per transaction (100,000 base units). The
   fee is per transaction, not per byte, so a batch payment costs one fee. While a full
   block of payments is waiting the wallet offers more, at most 50 minimum fees; `status`
   and the Mesh metadata give it as `suggested_fee`, and every preview shows the fee used.
@@ -115,7 +115,7 @@ frith-sdk mesh-client CLIENTDIR ID@ONION:PORT --port 8080   on the exchange's ma
 
 | Endpoint | What it returns |
 |---|---|
-| `/network/list`, `/network/status`, `/network/options` | Network `frith` / `frith-testnet-10`, tip, genesis, sync state. Peers are an empty list: they are onion services whose addresses stay private |
+| `/network/list`, `/network/status`, `/network/options` | Network `frith` / `frith-main`, tip, genesis, sync state. Peers are an empty list: they are onion services whose addresses stay private |
 | `/block`, `/block/transaction` | Every transaction with its public fee and output count, and operations for this node's own wallet only. Notes that settle without a transaction in the block (mining rewards and allocations) appear under `settled-HEIGHT` |
 | `/account/balance`, `/account/coins` | This wallet only, at the tip. Any form of its address is accepted; any other wallet gets error 6 |
 | `/mempool`, `/mempool/transaction` | Transactions that may be shown to anyone; no operations, since contents are private |
