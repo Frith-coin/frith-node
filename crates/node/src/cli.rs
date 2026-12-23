@@ -6,7 +6,7 @@ use crate::registry::Status;
 use crate::{
     book, carry,
     channel::{self, Identity},
-    ledger::{Handle, Rejected, now},
+    ledger::{Handle, Progress, Rejected, Sending, now},
     manifest::Manifest,
     mining,
     p2p::{Config, Node},
@@ -27,7 +27,7 @@ use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
     any::Any,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{Error, Result},
     path::{Path, PathBuf},
     sync::Arc,
@@ -83,9 +83,12 @@ Use the wallet in the node's folder:
   owner                          its owner code
   publish                        publish its address on chain, once, for ten minimum fees,
                                  so payers can use the short form
-  pay ADDRESS AMOUNT             preview a payment; nothing is sent
-  pay-many FILE                  preview up to 15 payments, one ADDRESS AMOUNT a line
+  pay ADDRESS AMOUNT [fee COINS] preview a payment; nothing is sent. The fee is chosen by
+                                 itself; a higher one passes a queue
+  pay-many FILE [fee COINS]      preview up to 15 payments, one ADDRESS AMOUNT a line
   confirm CODE                   send the payment previewed under CODE
+  sending                        payments that no block has yet
+  faster TXID                    preview the same payment at a higher fee, in its place
   received FROM_HEIGHT           payments received, and how final each is
   sent FROM_HEIGHT               payments made
 
@@ -102,7 +105,7 @@ Make wallets; each is a folder DIR:
 
 Sign on a computer without a network:
   watch DIR OUT                  a copy in OUT that sees and plans payments but cannot pay
-  request FILE pay ADDRESS AMOUNT | pay-many LIST | publish
+  request FILE pay ADDRESS AMOUNT | pay-many LIST | publish | faster TXID
                                  plan a payment into FILE
   sign DIR FILE SIGNED [CODE]    show what FILE pays; with the CODE shown, sign it
   submit SIGNED                  send it
@@ -134,7 +137,7 @@ Passwords are read from FRITH_PASSWORD. Control keys in the node's folder: with
 control-read.seed alone a program only reads; control-wallet.seed also pays; control.seed
 does everything. Give a program only the key it needs, with control.txt and network.txt.";
 /// Commands that the tool passes to the node on this computer.
-const NODE_COMMANDS: [&str; 24] = [
+const NODE_COMMANDS: [&str; 26] = [
     "status",
     "explorer",
     "block",
@@ -149,6 +152,8 @@ const NODE_COMMANDS: [&str; 24] = [
     "confirm",
     "received",
     "sent",
+    "sending",
+    "faster",
     "request",
     "submit",
     "release",
@@ -851,6 +856,11 @@ async fn open_wallet(dir: &Path, ledger: &Handle, secrets: Secrets) -> Result<Ha
             .map_err(|e| fail(format!("wallet: {e:?}")))?;
         console::row("Receiving", &format!("on {count} addresses"));
     }
+    if let Some(key) = ledger.call(|l| l.record_key()).await? {
+        for record in book::sending(dir, &key) {
+            ledger.call(move |l| l.resume(&record)).await?;
+        }
+    }
     Ok(address.owner)
 }
 /// The node's network side, set once it is up. Until then the wallet can already be read.
@@ -996,8 +1006,53 @@ async fn go_online(
             "frith-sdk and frith-miner --node can reach this node now"
         )
     ));
-    keep_current(ledger.clone(), node, o.verbose).await;
+    keep_current(dir, ledger.clone(), node, o.verbose).await;
     Err(fail("the ledger stopped"))
+}
+
+/// Sends this wallet's payments that the network had no room for or lost, and drops the
+/// records of those it need not follow any more. `followed` is what the last call saw.
+async fn resend(
+    dir: &Path,
+    ledger: &Handle,
+    node: &Node,
+    synced: bool,
+    followed: &mut HashSet<Hash>,
+) -> Result<()> {
+    let look = ledger.call(|l| (l.record_key(), l.followed(), l.due()));
+    let (Some(key), ids, due) = look.await? else {
+        return Ok(());
+    };
+    if followed.iter().any(|id| !ids.contains(id)) {
+        book::trim_sending(dir, &key, &ids);
+    }
+    *followed = ids.into_iter().collect();
+    // Without a peer to pass it on, it would later be announced as this node's own.
+    if let Some(tx) = due.filter(|_| synced && node.connections() > 0)
+        && let Ok(id) = node.submit(tx).await?
+        && let Some(record) = ledger.call(move |l| l.went_out(&id)).await?
+    {
+        let _ = book::keep_sending(dir, &key, &id, &record);
+    }
+    Ok(())
+}
+/// Follows a payment that was just sent, or that waits for room when `sent` is false.
+async fn follow(
+    dir: &Path,
+    ledger: &Handle,
+    tx: Tx,
+    to: Option<Vec<(Address, u64)>>,
+    sent: bool,
+) -> Result<()> {
+    let made = ledger.call(move |l| {
+        let id = tx.id(l.chain.chain_id());
+        (l.record_key(), id, l.follow(tx, to, sent))
+    });
+    // The payment is out already, so a full disk is no reason to report it as failed.
+    if let (Some(key), id, record) = made.await? {
+        let _ = book::keep_sending(dir, &key, &id, &record);
+    }
+    Ok(())
 }
 
 /// Hashes a block of this target takes on average.
@@ -1088,8 +1143,9 @@ fn span(secs: u64) -> String {
 /// Keeps the terminal current: a line per new block once synced, warnings as they
 /// change, and the status line. With `verbose`, or without a live terminal, the status is
 /// also printed as a line, every minute or every ten minutes.
-async fn keep_current(ledger: Handle, node: Arc<Node>, verbose: bool) {
+async fn keep_current(dir: &Path, ledger: Handle, node: Arc<Node>, verbose: bool) {
     let (mut shown, mut warned) = (None::<u64>, String::new());
+    let mut followed = HashSet::new();
     let mut printed = Instant::now();
     let every = Duration::from_secs(if verbose { 60 } else { 600 });
     loop {
@@ -1133,6 +1189,12 @@ async fn keep_current(ledger: Handle, node: Arc<Node>, verbose: bool) {
             return;
         };
         let synced = node.synced().await;
+        if resend(dir, &ledger, &node, synced, &mut followed)
+            .await
+            .is_err()
+        {
+            return;
+        }
         // Blocks are shown once synced; catching up, only the status line moves.
         if synced && shown.is_some() {
             for (h, lane, t, before) in new.iter().rev() {
@@ -1215,21 +1277,21 @@ fn required(line: &str) -> Role {
     let mut words = line.split_whitespace().skip_while(|w| *w == "json");
     match words.next() {
         Some(
-            "pay" | "pay-many" | "confirm" | "request" | "submit" | "release" | "publish"
-            | "address" | "origin",
+            "pay" | "pay-many" | "faster" | "confirm" | "request" | "submit" | "release"
+            | "publish" | "address" | "origin",
         ) => Role::Wallet,
         Some(
-            "status" | "pools" | "explorer" | "received" | "sent" | "validate" | "seeds" | "chain"
-            | "block" | "account" | "mempool" | "work" | "mined",
+            "status" | "pools" | "explorer" | "received" | "sent" | "sending" | "validate"
+            | "seeds" | "chain" | "block" | "account" | "mempool" | "work" | "mined",
         ) => Role::Read,
         _ => Role::Admin,
     }
 }
 /// Commands with a JSON form, for an exchange's own systems on the same computer.
-const JSON_COMMANDS: [&str; 19] = [
-    "release", "status", "pools", "received", "sent", "validate", "block", "pay", "pay-many",
-    "confirm", "account", "mempool", "request", "submit", "publish", "address", "origin", "work",
-    "mined",
+const JSON_COMMANDS: [&str; 21] = [
+    "release", "status", "pools", "received", "sent", "sending", "validate", "block", "pay",
+    "pay-many", "faster", "confirm", "account", "mempool", "request", "submit", "publish",
+    "address", "origin", "work", "mined",
 ];
 /// Optional `control-wallet.limit`: `COINS HOURS`, the most the wallet control key may pay
 /// out in any such span, fees included. Payments count when they are prepared.
@@ -1255,19 +1317,23 @@ impl Limit {
             spent: Default::default(),
         }))
     }
-    /// What `line` would pay out, with the network's `fee` or that for publishing.
-    fn cost(line: &str, fee: u64, publish_fee: u64) -> Result<u64> {
+    /// What `line` would pay out, with the network's fees where it names none.
+    fn cost(line: &str, fees: &Fees) -> Result<u64> {
         let words: Vec<&str> = line.split_whitespace().collect();
+        let (words, fee) = named_fee(&words)?;
+        let fee = fee.unwrap_or(fees.fee);
         let sum = |pairs: &[&str]| {
             pairs
                 .chunks(2)
                 .filter_map(|p| p.get(1))
                 .try_fold(0u64, |s, v| amount(v).map(|v| s.saturating_add(v)))
         };
-        let paid = match words[..] {
+        let paid = match words {
             ["pay", _, v] => amount(v)?,
-            ["pay-many", ref list @ ..] => sum(list)?,
-            ["publish"] => return Ok(publish_fee),
+            ["pay-many", list @ ..] => sum(list)?,
+            ["publish"] => return Ok(fees.publish),
+            // What it pays was counted with the first; a dearer fee each time was not.
+            ["faster", _] => return Ok(fees.faster),
             _ => return Ok(0),
         };
         Ok(paid.saturating_add(fee))
@@ -1336,14 +1402,15 @@ async fn control(
                 Some(rest) => (true, rest.to_string()),
                 None => (false, line),
             };
-            let (fee, publish_fee) = match role {
-                Role::Wallet => ledger.call(|l| fees(l)).await?,
-                _ => (0, 0),
+            let costs = match role {
+                Role::Wallet => {
+                    let line = line.clone();
+                    ledger.call(move |l| Fees::now(l, &line)).await?
+                }
+                _ => Fees::default(),
             };
             let limited = match (role, limit.lock().expect("limit").as_mut()) {
-                (Role::Wallet, Some(l)) => Limit::cost(&line, fee, publish_fee)
-                    .and_then(|c| l.take(c))
-                    .err(),
+                (Role::Wallet, Some(l)) => Limit::cost(&line, &costs).and_then(|c| l.take(c)).err(),
                 _ => None,
             };
             if let Some(e) = limited {
@@ -1403,20 +1470,25 @@ async fn control(
     }
 }
 /// Payments shown to the wallet's owner and waiting for their confirmation.
-type Holding = std::sync::Mutex<HashMap<String, (Tx, String, Instant)>>;
+type Holding = std::sync::Mutex<HashMap<String, Held>>;
+struct Held {
+    tx: Tx,
+    to: Vec<(Address, u64)>,
+    at: Instant,
+}
 const HOLD: Duration = Duration::from_secs(600);
 
-/// `address` holds the recipients' addresses, one per line.
-fn hold(held: &Holding, tx: Tx, address: &str) -> String {
+fn hold(held: &Holding, tx: Tx, to: Vec<(Address, u64)>) -> String {
     let mut b = [0u8; 4];
     getrandom::fill(&mut b).expect("operating system randomness");
     let code = hex(&b);
     let mut map = held.lock().expect("held payments");
-    map.retain(|_, (_, _, at)| at.elapsed() < HOLD);
+    map.retain(|_, h| h.at.elapsed() < HOLD);
     if map.len() >= 16 {
         map.clear();
     }
-    map.insert(code.clone(), (tx, address.to_string(), Instant::now()));
+    let at = Instant::now();
+    map.insert(code.clone(), Held { tx, to, at });
     code
 }
 
@@ -1445,60 +1517,97 @@ fn recipient(dir: &Path, key: Option<&frith_core::crypto::Key>, to: &Address) ->
 
 /// What a held payment does.
 enum Request {
-    One(Address, u64),
-    Many(Vec<(Address, u64)>),
-    Publish,
+    Pay(Vec<(Address, u64)>, u64),
+    Publish(u64),
+    /// Makes a payment that no block has yet again, at a higher fee.
+    Faster(Hash),
 }
+/// Payments that may wait in the wallet for room in the network; each is half a megabyte.
+const MAX_WAITING: usize = 60;
 /// Builds the transaction, runs every rule a node would, and holds it for confirmation.
 async fn preview(
     dir: &Path,
     held: &Holding,
     ledger: &Handle,
     request: Request,
-    fee: u64,
     json: bool,
 ) -> Result<String> {
-    let paid: Vec<(Address, u64)> = match &request {
-        Request::One(to, v) => vec![(to.clone(), *v)],
-        Request::Many(list) => list.clone(),
-        Request::Publish => vec![],
+    let publishing = matches!(request, Request::Publish(_));
+    let replaces = match request {
+        Request::Faster(id) => Some(id),
+        _ => None,
     };
-    let publishing = matches!(request, Request::Publish);
-    let (built, spendable, key, network) = ledger
+    struct Facts {
+        id: Hash,
+        spendable: u64,
+        key: Option<frith_core::crypto::Key>,
+        network: String,
+        ahead: usize,
+        next: u64,
+        waiting: usize,
+    }
+    let (built, facts) = ledger
         .call(move |l| {
-            let built = match &request {
-                Request::One(to, v) => l.create(to, *v, fee),
-                Request::Many(list) => l.create_many(list, fee),
-                Request::Publish => l.create_publish(fee),
+            let built = match request {
+                Request::Pay(to, fee) => l.create_many(&to, fee).map(|tx| (tx, to)),
+                Request::Publish(fee) => l.create_publish(fee).map(|tx| (tx, vec![])),
+                Request::Faster(id) => l.faster(&id),
             };
-            let built = built.map(|tx| {
+            let built = built.map(|(tx, to)| {
                 let check = l.trial(&tx);
-                (tx, check)
+                (tx, to, check)
             });
-            let p = l.chain.params();
-            let id = built.as_ref().ok().map(|(tx, _)| tx.id(l.chain.chain_id()));
-            (
-                built.map(|b| (b, id)),
-                l.balance().0,
-                l.record_key(),
-                p.name.to_string(),
-            )
+            let tx = built.as_ref().ok().map(|b| &b.0);
+            let id = tx.map_or(Hash::ZERO, |tx| tx.id(l.chain.chain_id()));
+            let held = |s: &&Sending| s.progress == Progress::Held;
+            let facts = Facts {
+                id,
+                spendable: l.balance().0,
+                key: l.record_key(),
+                network: l.chain.params().name.to_string(),
+                ahead: tx.map_or(0, |tx| l.ahead(&id, tx.fee)),
+                next: l.next_fee(),
+                waiting: l.sending().iter().filter(held).count(),
+            };
+            (built, facts)
         })
         .await?;
-    let ((tx, check), id) = built.map_err(|e| fail(e.to_string()))?;
+    let (tx, paid, check) = built.map_err(|e| match (e, replaces) {
+        (wallet_keys::Error::Unknown, Some(_)) => {
+            fail("no payment of this wallet waits under that id, or it was signed elsewhere")
+        }
+        (e, _) => fail(e.to_string()),
+    })?;
+    let Facts {
+        id,
+        spendable,
+        key,
+        network,
+        ahead,
+        next,
+        ..
+    } = facts;
+    let full = check == Err(Rejected::Full);
     match check {
         Ok(()) => {}
+        Err(Rejected::Full) if facts.waiting < MAX_WAITING => {}
+        Err(Rejected::Full) => {
+            return Err(fail(format!(
+                "the network is full and {MAX_WAITING} payments wait here already; offer a fee \
+                 of {} or try later",
+                coins(next)
+            )));
+        }
         Err(Rejected::Unwanted) => {
             return Err(fail(
-                "a node would not take this now (conflict or full pool); try later",
+                "a node would not take this now: it conflicts with another payment; try again",
             ));
         }
         Err(Rejected::Invalid(e)) => return Err(fail(format!("would be rejected: {e:?}"))),
     }
     let total: u64 = paid.iter().map(|(_, v)| *v).sum();
     let tells_exchange = paid.iter().any(|(a, v)| a.exchange && *v > 0);
-    let addresses: Vec<String> = paid.iter().map(|(a, _)| a.to_string()).collect();
-    let code = hold(held, tx.clone(), &addresses.join("\n"));
+    let code = hold(held, tx.clone(), paid.clone());
     if json {
         let to: Vec<Value> = paid
             .iter()
@@ -1517,8 +1626,9 @@ async fn preview(
             })
             .collect();
         return Ok(json!({
-            "code": code, "id": id.map(|i| hex(&i)), "to": to, "fee": tx.fee,
-            "total": total + tx.fee,
+            "code": code, "id": hex(&id), "to": to, "fee": tx.fee, "total": total + tx.fee,
+            "replaces": replaces.map(|i| hex(&i)), "blocks_before": ahead, "next_fee": next,
+            "waits_for_room": full,
             "spendable": spendable, "outputs": tx.outputs.len(), "tells_exchange_sender": tells_exchange,
             "network": network,
         })
@@ -1552,8 +1662,23 @@ async fn preview(
         }
         false => "",
     };
+    let queue = match (ahead, full) {
+        (0, false) => String::new(),
+        (_, false) => format!("\nqueue     about {ahead} blocks of others offer as much or more"),
+        (_, true) => {
+            "\nqueue     the network is full: this waits in the wallet until there is room".into()
+        }
+    };
+    let queue = match next > tx.fee && !queue.is_empty() {
+        true => format!("{queue}; a fee of {} goes first", coins(next)),
+        false => queue,
+    };
+    let instead = match replaces {
+        Some(i) => format!("\nreplaces  {}, so only one of the two can count", hex(&i)),
+        None => String::new(),
+    };
     Ok(format!(
-        "Payment preview: nothing has been sent.\n{}\n{what}{notice}\nnetwork   {network}\n\
+        "Payment preview: nothing has been sent.\n{}\n{what}{queue}{instead}{notice}\nnetwork   {network}\n\
          final     once sent it cannot be called back\n\
          checked   passes every rule a node applies today\n\
          Ask the recipient to read you the start and end of their address and compare.\n\
@@ -1628,11 +1753,59 @@ fn kind(o: &Origin) -> &'static str {
         (false, false) => "deposit",
     }
 }
-/// What a payment costs now, and what publishing an address costs.
-fn fees(l: &crate::ledger::Ledger) -> (u64, u64) {
-    let least = l.chain.params().min_fee.saturating_mul(PUBLISH_FEES);
-    let fee = l.suggested_fee();
-    (fee, fee.max(least))
+/// What things cost now.
+#[derive(Default)]
+struct Fees {
+    least: u64,
+    /// What a payment offers unless its command names a fee.
+    fee: u64,
+    /// What leads the queue.
+    next: u64,
+    publish: u64,
+    /// For the payment that a `faster` command names.
+    faster: u64,
+}
+impl Fees {
+    fn now(l: &crate::ledger::Ledger, line: &str) -> Self {
+        let least = l.chain.params().min_fee;
+        let fee = l.suggested_fee();
+        let again = line
+            .strip_prefix("faster ")
+            .and_then(|id| unhex(id.trim()).ok());
+        Self {
+            least,
+            fee,
+            next: l.next_fee(),
+            publish: fee.max(least.saturating_mul(PUBLISH_FEES)),
+            faster: again.map_or(0, |id| l.faster_fee(&id).unwrap_or(0)),
+        }
+    }
+    /// The fee for a payment that asks for `named`. Far more than what leads the queue is
+    /// taken for a slip.
+    fn pick(&self, named: Option<u64>) -> Result<u64> {
+        let most = self.next.saturating_mul(FEE_SLIP);
+        match named {
+            None => Ok(self.fee),
+            Some(f) if f < self.least => {
+                Err(fail(format!("the fee is at least {}", coins(self.least))))
+            }
+            Some(f) if f > most => Err(fail(format!(
+                "{} leads the queue now; a fee over {} looks like a mistake",
+                coins(self.next),
+                coins(most)
+            ))),
+            Some(f) => Ok(f),
+        }
+    }
+}
+/// A fee this many times above what leads the queue is refused.
+const FEE_SLIP: u64 = 10;
+/// Splits `fee COINS` off the end of a command.
+fn named_fee<'a, 'b>(words: &'a [&'b str]) -> Result<(&'a [&'b str], Option<u64>)> {
+    match words {
+        [rest @ .., "fee", f] => Ok((rest, Some(amount(f)?))),
+        _ => Ok((words, None)),
+    }
 }
 async fn command(
     line: &str,
@@ -1675,8 +1848,7 @@ async fn command(
     }
     let line = &expand(line, ledger).await?;
     let words: Vec<&str> = line.split_whitespace().collect();
-    let parse = |s: &str| s.parse::<Address>().map_err(wallet);
-    let (fee, publish_fee) = ledger.call(|l| fees(l)).await?;
+    let costs = ledger.call(|l| Fees::now(l, "")).await?;
     let tx = match words[..] {
         ["status"] => {
             let (height, tip, work, issued, (spendable, waiting), lanes, warning) = ledger
@@ -1763,7 +1935,8 @@ async fn command(
                     "spendable": spendable, "maturing": waiting, "moving": moving,
                     "wallet": has_wallet, "blocks_found": blocks, "lanes_last_100": lanes,
                     "warnings": warnings, "network": network, "genesis": genesis,
-                    "tip_time": tip_time, "min_fee": min_fee, "suggested_fee": fee, "can_sign": can_sign,
+                    "tip_time": tip_time, "min_fee": min_fee, "suggested_fee": costs.fee,
+                    "next_fee": costs.next, "can_sign": can_sign,
                     "light": light, "blocks_without_proofs": pruned,
                     "exchange_wallet": exchange,
                     "exchange": to.map(|a| json!({
@@ -1897,6 +2070,40 @@ async fn command(
                 format!("sent {amount} at height {}  {}  fee {fee}", s.height, hex(&s.tx))
             });
             return Ok(rows.collect::<Vec<_>>().join("\n"));
+        }
+        ["sending"] => {
+            let list = ledger.call(|l| l.sending()).await?;
+            let rows = list.iter().map(|s| {
+                let (state, blocks) = match s.progress {
+                    Progress::Waiting(n) => ("waiting", Some(n)),
+                    Progress::Held => ("held", None),
+                    Progress::Dropped => ("dropped", None),
+                };
+                if json {
+                    return json!({
+                        "tx": hex(&s.id), "amount": s.amount, "fee": s.fee, "time": s.time,
+                        "publishes": s.publishes, "state": state, "blocks_before": blocks,
+                    });
+                }
+                let what = match (s.publishes, s.amount) {
+                    (true, _) => "this wallet's address".into(),
+                    (_, Some(v)) => coins(v),
+                    _ => "a payment signed elsewhere".into(),
+                };
+                let state = match (state, blocks) {
+                    (_, Some(0)) => "waiting for the next block".into(),
+                    (_, Some(n)) => format!("waiting, about {n} blocks of others first"),
+                    ("held", _) => "waiting for room in the network".into(),
+                    _ => "not sent: no block took it, and its coins are back".to_string(),
+                };
+                Value::from(format!("{what}  {}  fee {}  {state}", hex(&s.id), coins(s.fee)))
+            });
+            let rows: Vec<Value> = rows.collect();
+            return Ok(match (json, rows.is_empty()) {
+                (true, _) => Value::from(rows).to_string(),
+                (_, true) => "nothing is waiting for a block".into(),
+                _ => rows.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"),
+            });
         }
         ["validate", text] => {
             let answer = text.parse::<Address>();
@@ -2143,69 +2350,55 @@ async fn command(
             let ids: Vec<String> = ids.iter().map(|i| hex(i)).collect();
             return Ok(Value::from(ids).to_string());
         }
-        ["pay", to, value] => {
-            let (to, value) = (parse(to)?, amount(value)?);
-            let request = Request::One(to, value);
-            return preview(dir, held, ledger, request, fee, json).await;
-        }
-        ["pay-many", ref list @ ..] if !list.is_empty() && list.len() % 2 == 0 => {
-            let to = list
-                .chunks(2)
-                .map(|p| Ok((parse(p[0])?, amount(p[1])?)))
-                .collect::<Result<Vec<_>>>()?;
-            if to.len() >= frith_shield::BATCH {
-                return Err(fail(format!("at most {} recipients", frith_shield::BATCH - 1)));
-            }
-            return preview(dir, held, ledger, Request::Many(to), fee, json).await;
+        ["pay" | "pay-many", ..] => {
+            let (words, fee) = named_fee(&words)?;
+            let request = Request::Pay(recipients(words)?, costs.pick(fee)?);
+            return preview(dir, held, ledger, request, json).await;
         }
         ["publish"] => {
-            let fee = fee.max(publish_fee);
-            return preview(dir, held, ledger, Request::Publish, fee, json).await;
+            let request = Request::Publish(costs.publish);
+            return preview(dir, held, ledger, request, json).await;
+        }
+        ["faster", id] => {
+            return preview(dir, held, ledger, Request::Faster(unhex(id)?), json).await;
         }
         ["confirm", code] => {
             // Before the payment is taken out, so the code still works afterwards.
-            let node = &linked(online)?.node;
+            linked(online)?;
             let entry = held.lock().expect("held payments").remove(code);
-            let Some((tx, address, _)) = entry.filter(|e| e.2.elapsed() < HOLD) else {
+            let Some(Held { tx, to, .. }) = entry.filter(|h| h.at.elapsed() < HOLD) else {
                 return Err(fail("no payment waits under that code; preview it again"));
             };
             let key = ledger.call(|l| l.record_key()).await?;
-            let sent = match node.submit(tx).await? {
-                Ok(id) => hex(&id),
-                Err(Rejected::Unwanted) => {
-                    return Err(fail("conflicts with another transaction; preview it again"));
-                }
-                Err(Rejected::Invalid(e)) => return Err(fail(format!("{e:?}"))),
-            };
-            if let Some(k) = key {
-                for a in address.lines() {
-                    book::remember(dir, &k, a)?;
-                    if exchange_address(a).is_ok() {
-                        book::remember_exchange(dir, &k, a)?;
-                    }
+            let addresses: Vec<String> = to.iter().map(|(a, _)| a.to_string()).collect();
+            let answer = hand_over(dir, ledger, online, tx, Some(to), json).await?;
+            // The payment is out already, so a full disk is no reason to report it as failed.
+            for a in addresses.iter().filter(|_| key.is_some()) {
+                let key = key.as_ref().expect("a wallet's key");
+                let _ = book::remember(dir, key, a);
+                if exchange_address(a).is_ok() {
+                    let _ = book::remember_exchange(dir, key, a);
                 }
             }
-            return Ok(match json {
-                true => json!({ "sent": [sent] }).to_string(),
-                false => format!("sent {sent}"),
-            });
-        }
-        ["request", "publish"] => {
-            let fee = fee.max(publish_fee);
-            let r = ledger.call(move |l| l.plan_publish(fee)).await?.map_err(wallet)?;
-            return Ok(request_json(&r).to_string());
+            return Ok(answer);
         }
         ["request", ref rest @ ..] => {
-            let to = match rest {
-                ["pay", to, value] => vec![(parse(to)?, amount(value)?)],
-                ["pay-many", list @ ..] if !list.is_empty() && list.len() % 2 == 0 => {
-                    let to = list.chunks(2).map(|p| Ok((parse(p[0])?, amount(p[1])?)));
-                    to.collect::<Result<Vec<_>>>()?
+            let (rest, fee) = named_fee(rest)?;
+            if fee.is_some() && !matches!(rest, ["pay" | "pay-many", ..]) {
+                return Err(fail("only pay and pay-many take a fee"));
+            }
+            let made = match rest {
+                ["publish"] => ledger.call(move |l| l.plan_publish(costs.publish)).await?,
+                ["faster", id] => {
+                    let id = unhex(id)?;
+                    ledger.call(move |l| l.plan_faster(&id)).await?
                 }
-                _ => return Err(fail("request pay ADDRESS AMOUNT | pay-many LIST")),
+                _ => {
+                    let (to, fee) = (recipients(rest)?, costs.pick(fee)?);
+                    ledger.call(move |l| l.plan(&to, fee)).await?
+                }
             };
-            let r = ledger.call(move |l| l.plan(&to, fee)).await?.map_err(wallet)?;
-            return Ok(request_json(&r).to_string());
+            return Ok(request_json(&made.map_err(wallet)?).to_string());
         }
         ["submit", data] => Ok(decode::<Tx>(&unhex_bytes(data)?)
             .ok_or_else(|| fail("not a transaction made by frith-sdk sign"))?),
@@ -2219,12 +2412,57 @@ async fn command(
         _ => return Err(fail("unknown command")),
     }
     .map_err(wallet)?;
-    match linked(online)?.node.submit(tx).await? {
-        Ok(id) if json => Ok(json!({ "sent": [hex(&id)] }).to_string()),
-        Ok(id) => Ok(format!("sent {}", hex(&id))),
-        Err(Rejected::Unwanted) => Err(fail("conflicts with another transaction")),
-        Err(Rejected::Invalid(e)) => Err(fail(format!("{e:?}"))),
+    hand_over(dir, ledger, online, tx, None, json).await
+}
+/// Whom `pay ADDRESS AMOUNT` or `pay-many ADDRESS AMOUNT ...` pays.
+fn recipients(words: &[&str]) -> Result<Vec<(Address, u64)>> {
+    let list = match words {
+        ["pay", list @ ..] if list.len() == 2 => list,
+        ["pay-many", list @ ..] if !list.is_empty() && list.len() % 2 == 0 => list,
+        _ => {
+            return Err(fail(
+                "expected pay ADDRESS AMOUNT or pay-many LIST, then fee COINS",
+            ));
+        }
+    };
+    if list.len() / 2 >= frith_shield::BATCH {
+        let most = frith_shield::BATCH - 1;
+        return Err(fail(format!("at most {most} recipients")));
     }
+    let pay = |p: &[&str]| {
+        let to = p[0].parse::<Address>().map_err(|e| fail(e.to_string()))?;
+        Ok((to, amount(p[1])?))
+    };
+    list.chunks(2).map(pay).collect()
+}
+/// Gives a signed payment to the network and follows it. When the network is full it waits
+/// here, and goes out by itself once there is room.
+async fn hand_over(
+    dir: &Path,
+    ledger: &Handle,
+    online: &Online,
+    tx: Tx,
+    to: Option<Vec<(Address, u64)>>,
+    json: bool,
+) -> Result<String> {
+    let id = {
+        let chain = ledger.call(|l| *l.chain.chain_id()).await?;
+        hex(&tx.id(&chain))
+    };
+    let sent = match linked(online)?.node.submit(tx.clone()).await? {
+        Ok(_) => true,
+        Err(Rejected::Full) => false,
+        Err(Rejected::Unwanted) => {
+            return Err(fail("conflicts with another payment; preview it again"));
+        }
+        Err(Rejected::Invalid(e)) => return Err(fail(format!("{e:?}"))),
+    };
+    follow(dir, ledger, tx, to, sent).await?;
+    Ok(match (json, sent) {
+        (true, _) => json!({ "sent": [id], "waits_for_room": !sent }).to_string(),
+        (_, true) => format!("sent {id}"),
+        _ => format!("the network is full: {id} waits here and goes out when there is room"),
+    })
 }
 /// How long a miner that already works on the tip waits for a new one before it is given
 /// the same height again, with the transactions that came meanwhile.
@@ -2367,11 +2605,12 @@ async fn ctl(dir: &Path, words: &[String], beside: Option<&dyn Beside>) -> Resul
         _ => (false, words),
     };
     let mut sent: Vec<String> = json.then(|| "json".to_string()).into_iter().collect();
-    if let [w, file] = words
+    if let [w, file, fee @ ..] = words
         && w == "pay-many"
     {
         sent.push(w.clone());
         sent.extend(payment_file(file)?);
+        sent.extend(fee.iter().cloned());
         return show(dir, &sent).await;
     }
     // The node's process reads the file, so a large one need not cross the channel.
@@ -2406,9 +2645,10 @@ async fn ctl(dir: &Path, words: &[String], beside: Option<&dyn Beside>) -> Resul
     {
         let mut sent = vec!["json".to_string(), w.clone()];
         match rest {
-            [k, list] if k == "pay-many" => {
+            [k, list, fee @ ..] if k == "pay-many" => {
                 sent.push(k.clone());
                 sent.extend(payment_file(list)?);
+                sent.extend(fee.iter().cloned());
             }
             _ => sent.extend(rest.iter().cloned()),
         }
@@ -2921,7 +3161,8 @@ mod tests {
             span: Duration::from_secs(3600),
             spent: Default::default(),
         };
-        let mut pay = |line: &str| Limit::cost(line, 0, 0).and_then(|c| l.take(c));
+        let free = Fees::default();
+        let mut pay = |line: &str| Limit::cost(line, &free).and_then(|c| l.take(c));
         pay("pay ADDRESS 4").unwrap();
         pay("pay-many A 2.5 B 3.5").unwrap();
         assert!(pay("pay ADDRESS 0.00000001").is_err());
@@ -2932,9 +3173,19 @@ mod tests {
             "spent outside the span no longer counts"
         );
         // Fees count too, or a thief could burn the balance in tiny payments.
-        let cost = |line| Limit::cost(line, 7, 70).unwrap();
+        let fees = Fees {
+            fee: 7,
+            publish: 70,
+            faster: 14,
+            ..Fees::default()
+        };
+        let cost = |line| Limit::cost(line, &fees).unwrap();
         assert_eq!(cost("pay ADDRESS 0.00000001"), 8);
         assert_eq!(cost("pay-many A 0.00000001 B 0.00000002"), 10);
+        assert_eq!(cost("pay ADDRESS 0.00000001 fee 0.00000500"), 501);
+        assert_eq!(cost("pay-many A 0.00000001 fee 0.00000500"), 501);
+        assert_eq!(cost("faster TXID"), 14);
+        assert!(Limit::cost("pay ADDRESS 1 fee many", &fees).is_err());
         assert_eq!(cost("publish"), 70);
         assert_eq!(cost("confirm CODE"), 0);
     }
@@ -2945,13 +3196,19 @@ mod tests {
             "pools",
             "explorer",
             "received 1",
+            "sending",
             "seeds",
             "chain",
             "block 4",
         ] {
             assert_eq!(required(line), Role::Read, "{line}");
         }
-        for line in ["pay ADDRESS 1", "confirm CODE", "origin TXID"] {
+        for line in [
+            "pay ADDRESS 1",
+            "faster TXID",
+            "confirm CODE",
+            "origin TXID",
+        ] {
             assert_eq!(required(line), Role::Wallet, "{line}");
         }
         // Anything not listed needs the full key, including commands added later.
@@ -2959,6 +3216,233 @@ mod tests {
             assert_eq!(required(line), Role::Admin, "{line}");
         }
         assert!(Role::Read < Role::Wallet && Role::Wallet < Role::Admin);
+    }
+    /// The whole way of a payment made while the network is full: it waits here, survives a
+    /// restart, goes out when there is room, can be sped up, and arrives exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_busy_network_neither_loses_nor_doubles_a_payment() {
+        let dir = std::env::temp_dir().join(format!("frith-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (me, shop) = (Secrets::generate(), Secrets::generate());
+        let other = || Secrets::generate().address().unwrap().owner;
+        let mut p = Params::test([me.address().unwrap().owner, other(), other()]);
+        p.maturity = 2;
+        let start = || {
+            let p = p.clone();
+            Handle::start(move || Chain::memory(p)).unwrap()
+        };
+        let (mine, theirs) = (start(), start());
+        let miner = other();
+        let block = async |l: &Handle| {
+            let made = l.call(move |l| l.template(0, &|r| vec![(miner, r)])).await;
+            let (mut block, seed) = made.unwrap().unwrap();
+            let mut h = frith_core::pow::Hasher::new(frith_core::params::Pow::Test, false);
+            while h.hash(0, &seed, &encode(&block.header)).unwrap() > block.header.target {
+                block.header.nonce += 1;
+            }
+            for l in [&mine, &theirs] {
+                let block = block.clone();
+                let _ = l.call(move |l| l.submit_block(&block)).await.unwrap();
+            }
+            block
+        };
+        let mut blocks = vec![];
+        for _ in 0..4 {
+            blocks.push(block(&mine).await);
+        }
+        open_wallet(&dir, &mine, me.clone()).await.unwrap();
+        let reader = shop.clone();
+        let opened = theirs
+            .call(move |l| l.open_wallet(reader).map(|_| ()))
+            .await;
+        opened.unwrap().unwrap();
+
+        let join = async |l: &Handle, peers: Vec<PeerAddr>| {
+            let listener = Transport::Loopback.listen("peer").await.unwrap();
+            let mut c = Config::tor(dir.join(format!("{}.bin", listener.port)), peers);
+            (c.interval, c.embargo) = (Duration::from_millis(50), Duration::from_millis(300));
+            (c.meetings, c.stamp_bits, c.puzzle_bits, c.routes) = (false, 4, 4, 1);
+            (c.cover, c.probe) = (Duration::ZERO, Duration::ZERO);
+            let id = Identity::from_seed(&Secrets::generate().view);
+            let node = Node::start(l.clone(), Transport::Loopback, id, Some(listener), c);
+            Arc::new(node.await.unwrap())
+        };
+        let far = join(&theirs, vec![]).await;
+        let near = join(&mine, vec![far.address().unwrap().clone()]).await;
+        until("joining", async || near.synced().await).await;
+        let (held, online) = (Holding::default(), Online::new());
+        let work = Default::default();
+        assert!(
+            online
+                .set(Links {
+                    node: near.clone(),
+                    work
+                })
+                .is_ok()
+        );
+        let run = async |line: String| -> std::result::Result<Value, String> {
+            let answer = command(&line, true, &dir, &held, &mine, &online).await;
+            let answer = answer.map_err(|e| e.to_string())?;
+            Ok(serde_json::from_str(&answer).unwrap())
+        };
+        let files = || std::fs::read_dir(dir.join("sending")).map_or(0, |d| d.count());
+        let mut followed = HashSet::new();
+
+        // Quiet: the minimum fee, and nothing to say about a queue.
+        let to = shop.address().unwrap().to_string();
+        let v = run(format!("pay {to} 5")).await.unwrap();
+        assert_eq!(
+            (v["fee"].as_u64(), v["blocks_before"].as_u64()),
+            (Some(10), Some(0))
+        );
+        assert_eq!(v["waits_for_room"], false);
+        // Full of payments at more than a wallet offers by itself.
+        let whom = shop.address().unwrap();
+        let stand_in = mine
+            .call(move |l| l.create(&whom, 1, 10))
+            .await
+            .unwrap()
+            .unwrap();
+        let tx = stand_in.clone();
+        mine.call(move |l| l.crowd(&tx, 300, |_| 5_000))
+            .await
+            .unwrap();
+        let v = run(format!("pay {to} 5")).await.unwrap();
+        assert_eq!(
+            (v["fee"].as_u64(), v["next_fee"].as_u64()),
+            (Some(500), Some(5_010))
+        );
+        assert_eq!(
+            (v["blocks_before"].as_u64(), &v["waits_for_room"]),
+            (Some(5), &true.into())
+        );
+        let refused = async |fee: &str| run(format!("pay {to} 5 fee {fee}")).await.unwrap_err();
+        assert!(refused("0.00000009").await.contains("at least"));
+        assert!(refused("1").await.contains("mistake"));
+        let paid = run(format!("pay {to} 5 fee 0.00005010")).await.unwrap();
+        assert_eq!(
+            (paid["fee"].as_u64(), &paid["waits_for_room"]),
+            (Some(5_010), &false.into())
+        );
+
+        let sent = run(format!("confirm {}", v["code"].as_str().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(sent["waits_for_room"], true);
+        let first = sent["sent"][0].as_str().unwrap().to_string();
+        let list = run("sending".into()).await.unwrap();
+        assert_eq!(
+            (&list[0]["tx"], &list[0]["state"]),
+            (&first.clone().into(), &"held".into())
+        );
+        assert_eq!((list[0]["amount"].as_u64(), files()), (Some(5 * COIN), 1));
+        resend(&dir, &mine, &near, true, &mut followed)
+            .await
+            .unwrap();
+        assert_eq!(run("sending".into()).await.unwrap()[0]["state"], "held");
+        // The node starts again.
+        let again = start();
+        for b in blocks {
+            again
+                .call(move |l| l.submit_block(&b))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        open_wallet(&dir, &again, me).await.unwrap();
+        let kept = again.call(|l| (l.sending(), l.moving())).await.unwrap();
+        assert_eq!((hex(&kept.0[0].id), kept.0.len()), (first.clone(), 1));
+        assert!(kept.0[0].progress == Progress::Held && kept.1 > 0);
+
+        // Room again, but no peer to hand it to yet: it stays.
+        mine.call(move |l| l.crowd(&stand_in, 0, |_| 0))
+            .await
+            .unwrap();
+        resend(&dir, &mine, &near, false, &mut followed)
+            .await
+            .unwrap();
+        assert_eq!(run("sending".into()).await.unwrap()[0]["state"], "held");
+        resend(&dir, &mine, &near, true, &mut followed)
+            .await
+            .unwrap();
+        assert_eq!(run("sending".into()).await.unwrap()[0]["state"], "waiting");
+        let there = async |id: &str| {
+            let id = unhex(id).unwrap();
+            theirs.call(move |l| l.is_public(&id)).await.unwrap()
+        };
+        until("the payment at the other node", async || {
+            there(&first).await
+        })
+        .await;
+
+        // Faster: the other node lets the first one go for it.
+        let v = run(format!("faster {first}")).await.unwrap();
+        assert_eq!(
+            (&v["replaces"], v["fee"].as_u64()),
+            (&first.clone().into(), Some(1_000))
+        );
+        assert_eq!(v["to"][0]["amount"].as_u64(), Some(5 * COIN));
+        let sent = run(format!("confirm {}", v["code"].as_str().unwrap()))
+            .await
+            .unwrap();
+        let second = sent["sent"][0].as_str().unwrap().to_string();
+        assert!(second != first && sent["waits_for_room"] == false);
+        until("the faster payment at the other node", async || {
+            there(&second).await
+        })
+        .await;
+        let old = unhex(&first).unwrap();
+        assert!(!theirs.call(move |l| l.has_tx(&old)).await.unwrap());
+        assert!(
+            run(format!("faster {first}"))
+                .await
+                .unwrap_err()
+                .contains("no payment")
+        );
+        resend(&dir, &mine, &near, true, &mut followed)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                run("sending".into())
+                    .await
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                files()
+            ),
+            (1, 1)
+        );
+
+        // Whatever is still previewed for the same coins is worthless once a block has it.
+        block(&theirs).await;
+        assert_eq!(run("sending".into()).await.unwrap(), json!([]));
+        let rows = run("sent 0".into()).await.unwrap();
+        assert_eq!(
+            (&rows[0]["tx"], rows.as_array().unwrap().len()),
+            (&second.into(), 1)
+        );
+        let late = run(format!("confirm {}", paid["code"].as_str().unwrap())).await;
+        assert!(late.is_err(), "{late:?}");
+        for _ in 0..12 {
+            block(&theirs).await;
+        }
+        let got = theirs.call(|l| l.received(0)).await.unwrap();
+        assert_eq!(got.iter().map(|r| r.value).collect::<Vec<_>>(), [5 * COIN]);
+        resend(&dir, &mine, &near, true, &mut followed)
+            .await
+            .unwrap();
+        assert_eq!(files(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
+        let start = Instant::now();
+        while !f().await {
+            assert!(start.elapsed().as_secs() < 60, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     /// Many cards on one node share its work, and every one's find is still accepted.
     #[tokio::test(flavor = "multi_thread")]
@@ -3077,6 +3561,8 @@ mod tests {
             "explorer",
             "received",
             "sent",
+            "sending",
+            "faster",
             "validate",
             "seeds",
             "chain",
@@ -3104,6 +3590,7 @@ mod tests {
             "1e999",
             "NaN",
             "0.00000001",
+            "fee",
             ".",
             "184467440737.09551615",
             "€",
@@ -3129,16 +3616,16 @@ mod tests {
         };
         let (held, online) = (Holding::default(), Online::new());
         for _ in 0..4_000 {
-            let mut line = vec![words[pick(24)]];
+            let mut line = vec![words[pick(26)]];
             line.extend((0..pick(5)).map(|_| words[pick(words.len())]));
             let line = line.join(" ");
-            let _ = Limit::cost(&line, 1, 1);
+            let _ = Limit::cost(&line, &Fees::default());
             for json in [false, true] {
                 let _ = command(&line, json, &dir, &held, &ledger, &online).await;
             }
             assert!(ledger.call(|l| l.chain.height()).await.is_ok(), "{line}");
         }
-        for line in ["status", "received 0", "sent 0", "account"] {
+        for line in ["status", "received 0", "sent 0", "sending", "account"] {
             let answer = command(line, true, &dir, &held, &ledger, &online).await;
             let v: Value = serde_json::from_str(&answer.unwrap()).unwrap();
             assert!(line != "status" || v["online"] == false && v["synced"] == false);

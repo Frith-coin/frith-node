@@ -79,6 +79,12 @@ A wallet is one file, encrypted with its password (Argon2id, PBKDF2, AES-256-GCM
 words restore it from the chain. Signed payments do not expire. A node drops one that no
 block took within 72 blocks, and the wallet can then spend those coins again.
 
+**Busy days.** When more payments wait than a block holds, miners take the highest fees first.
+A node keeps 300 waiting payments. The wallet raises its fee by itself, up to 50 times the
+minimum, and the sender can choose a higher one. A payment that finds the network full waits in
+the wallet and goes out when there is room. A waiting payment can be made again at twice its fee
+or more. Both spend the same coins, so the chain can take only one of them.
+
 ## Cryptography
 
 | Use | Algorithm |

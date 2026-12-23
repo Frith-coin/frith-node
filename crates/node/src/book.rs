@@ -1,15 +1,18 @@
 //! Addresses this wallet has paid, kept encrypted beside the node so a payment preview can
 //! tell a familiar recipient from a new one, and a new one made to look familiar. The last
-//! exchange paid is kept the same way.
+//! exchange paid and the payments no block has taken yet are kept the same way.
 
 use frith_core::{
+    Hash,
     crypto::{Aead, Key, derive},
     wallet::Address,
 };
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 const FILE: &str = "paid.bin";
 const EXCHANGE: &str = "exchange.bin";
+/// The folder of the payments on their way, a file each.
+const SENDING: &str = "sending";
 /// Characters compared at each end of an address: as many as the wallet app marks for
 /// people to compare, so a forgery good enough to pass that look is reported.
 const ENDS: usize = 4;
@@ -37,33 +40,68 @@ fn ends(address: &str) -> (&str, &str) {
     (&address[..split], &address[tail.max(split)..])
 }
 
-/// The text sealed in a file of `dir`; none when it is missing, damaged or another wallet's.
-fn open(dir: &Path, file: &str, key: &Key) -> Option<String> {
+/// What is sealed in a file of `dir`; none when it is missing, damaged or another wallet's.
+fn open(dir: &Path, file: &str, key: &Key) -> Option<Vec<u8>> {
     let bytes = std::fs::read(dir.join(file)).ok()?;
     let (salt, sealed) = bytes.split_at_checked(32)?;
     let aead = Aead::new(&derive(key, salt, "frith/paid-book"));
     // What each file is stays bound to it, so one is never read as the other.
     let name = file.strip_suffix(".bin")?;
-    String::from_utf8(aead.open(&[0; 12], name.as_bytes(), sealed)?).ok()
+    aead.open(&[0; 12], name.as_bytes(), sealed)
 }
-fn seal(dir: &Path, file: &str, key: &Key, text: &str) -> std::io::Result<()> {
+fn seal(dir: &Path, file: &str, key: &Key, data: &[u8]) -> std::io::Result<()> {
     // A fresh salt makes a fresh key for every write, so the fixed nonce never repeats.
     let mut salt = [0u8; 32];
     getrandom::fill(&mut salt).expect("operating system randomness");
     let aead = Aead::new(&derive(key, &salt, "frith/paid-book"));
     let name = file.trim_end_matches(".bin");
     let mut out = salt.to_vec();
-    out.extend(aead.seal(&[0; 12], name.as_bytes(), text.as_bytes()));
+    out.extend(aead.seal(&[0; 12], name.as_bytes(), data));
     let tmp = dir.join(format!("{name}.tmp"));
     std::fs::write(&tmp, out)?;
     std::fs::rename(tmp, dir.join(file))
 }
 /// The deposit address of the exchange this wallet paid last.
 pub fn exchange(dir: &Path, key: &Key) -> Option<Address> {
-    open(dir, EXCHANGE, key)?.parse().ok()
+    String::from_utf8(open(dir, EXCHANGE, key)?)
+        .ok()?
+        .parse()
+        .ok()
 }
 pub fn remember_exchange(dir: &Path, key: &Key, address: &str) -> std::io::Result<()> {
-    seal(dir, EXCHANGE, key, address)
+    seal(dir, EXCHANGE, key, address.as_bytes())
+}
+/// Keyed, so the names do not say which transactions on the chain are this wallet's.
+fn sending_file(key: &Key, id: &Hash) -> String {
+    let name: String = derive(key, &id.0, "frith/sending")[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    name + ".bin"
+}
+/// Keeps the record of the payment `id`, so that a restart does not lose it.
+pub fn keep_sending(dir: &Path, key: &Key, id: &Hash, record: &[u8]) -> std::io::Result<()> {
+    let dir = dir.join(SENDING);
+    std::fs::create_dir_all(&dir)?;
+    seal(&dir, &sending_file(key, id), key, record)
+}
+/// The records kept, in no order.
+pub fn sending(dir: &Path, key: &Key) -> Vec<Vec<u8>> {
+    let dir = dir.join(SENDING);
+    let files = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+    let names = files.filter_map(|f| f.file_name().into_string().ok());
+    names.filter_map(|n| open(&dir, &n, key)).collect()
+}
+/// Deletes this wallet's records of payments that are not in `ids`.
+pub fn trim_sending(dir: &Path, key: &Key, ids: &[Hash]) {
+    let keep: HashSet<String> = ids.iter().map(|id| sending_file(key, id)).collect();
+    let dir = dir.join(SENDING);
+    let files = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+    for name in files.filter_map(|f| f.file_name().into_string().ok()) {
+        if !keep.contains(&name) && open(&dir, &name, key).is_some() {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    }
 }
 
 /// An address paid before.
@@ -77,7 +115,9 @@ struct Paid {
 /// One record per line.
 fn load(dir: &Path, key: &Key) -> Vec<Paid> {
     let text = open(dir, FILE, key).unwrap_or_default();
-    text.lines()
+    String::from_utf8(text)
+        .unwrap_or_default()
+        .lines()
         .filter_map(|l| {
             let mut w = l.split(' ');
             Some(Paid {
@@ -91,7 +131,8 @@ fn load(dir: &Path, key: &Key) -> Vec<Paid> {
 }
 fn store(dir: &Path, key: &Key, book: &[Paid]) -> std::io::Result<()> {
     let line = |p: &Paid| format!("{} {} {} {}\n", p.head, p.tail, p.times, p.short);
-    seal(dir, FILE, key, &book.iter().map(line).collect::<String>())
+    let text: String = book.iter().map(line).collect();
+    seal(dir, FILE, key, text.as_bytes())
 }
 fn short_form(address: &str) -> String {
     let a = address.parse::<Address>();
@@ -183,6 +224,32 @@ mod tests {
     }
 
     #[test]
+    fn payments_on_their_way_are_kept_until_a_block_has_them() {
+        let dir = std::env::temp_dir().join(format!("frith-book-s-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = [7u8; 32];
+        assert!(sending(&dir, &key).is_empty());
+        let ids = [Hash([1; 48]), Hash([2; 48])];
+        for (id, record) in ids.iter().zip([b"one", b"two"]) {
+            keep_sending(&dir, &key, id, b"old").unwrap();
+            keep_sending(&dir, &key, id, record).unwrap();
+        }
+        let mut all = sending(&dir, &key);
+        all.sort();
+        assert_eq!(all, [b"one", b"two"]);
+        assert!(sending(&dir, &[8; 32]).is_empty(), "another wallet's key");
+        for f in std::fs::read_dir(dir.join(SENDING)).unwrap() {
+            let name = f.unwrap().file_name().into_string().unwrap();
+            assert!(!name.contains("0101") && !name.contains("0202"), "{name}");
+        }
+        trim_sending(&dir, &[8; 32], &[]);
+        assert_eq!(sending(&dir, &key).len(), 2);
+        trim_sending(&dir, &key, &ids[1..]);
+        assert_eq!(sending(&dir, &key), [b"two"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn familiar_new_and_lookalike_recipients_are_told_apart() {
         let dir = std::env::temp_dir().join(format!("frith-book-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -219,7 +286,8 @@ mod tests {
         assert!(matches!(assess(&dir, &key, &end), Seen::Lookalike(_)));
         // A record of an earlier version, without the short form, still counts.
         let (head, tail) = ends(&b);
-        seal(&dir, FILE, &key, &format!("{head} {tail} 4\n")).unwrap();
+        let old = format!("{head} {tail} 4\n");
+        seal(&dir, FILE, &key, old.as_bytes()).unwrap();
         assert_eq!(assess(&dir, &key, &b), Seen::Before(4));
         // Another wallet's key cannot read the record.
         assert_eq!(assess(&dir, &[8u8; 32], &b), Seen::New);

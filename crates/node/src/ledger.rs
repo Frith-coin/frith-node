@@ -5,7 +5,7 @@ use frith_core::{
     origin::{self, Recorded},
     params::MAX_TXS,
     state::Invalid,
-    tx::{Block, Header, Tx},
+    tx::{Block, Header, PUBLISH_FEES, Tx},
     wallet::{self, Address, Movement, Origin, Owned, Request, Secrets, Sent, View, Wallet},
 };
 use std::{
@@ -90,6 +90,12 @@ pub const WAIT: u64 = 72;
 /// A transaction replaces waiting ones that spend the same notes only for this many times
 /// their fees. Few steps fit below any sum, so replacing is no way to flood the network.
 pub const REPLACE: u64 = 2;
+/// Blocks that had room for a payment of this wallet but lack it before it is sent again:
+/// if miners still had it, one of these would hold it.
+const LOST: u64 = 2;
+/// Blocks for which a payment that a block holds is still followed, in case of a
+/// reorganization.
+const BURIED: u64 = 10;
 /// Most that a wallet offers by itself to get ahead of others, in minimum fees.
 pub const MAX_FEE_STEPS: u64 = 50;
 
@@ -103,8 +109,62 @@ pub enum Event {
 pub enum Rejected {
     /// The sender should have known better.
     Invalid(Invalid),
-    /// Honest timing differences, conflicts or a full pool.
+    /// Honest timing differences or conflicts.
     Unwanted,
+    /// Valid, but others that offer more fill every place.
+    Full,
+}
+/// A payment this wallet sent, kept until a block holds it, so that it outlives a restart
+/// and a full network.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Outgoing {
+    pub tx: Tx,
+    /// Whom it pays: nobody when it publishes the wallet's address, and none when that is
+    /// not known here, for a payment signed elsewhere.
+    pub to: Option<Vec<(String, u64)>>,
+    pub time: u64,
+    /// The height at which it was made.
+    pub made: u64,
+    /// The height at which the network last took it; none when it had no room so far.
+    pub sent: Option<u64>,
+    /// The first height at which it was not waiting here though blocks had room for it.
+    #[serde(skip)]
+    missing: Option<u64>,
+    /// The height at which a block had it, or its notes in another payment.
+    #[serde(skip)]
+    taken: Option<u64>,
+}
+impl Outgoing {
+    /// The last height at which other nodes may still hold it. They got it up to a block
+    /// later than this one.
+    fn until(&self) -> u64 {
+        self.sent.map_or(self.made, |h| h + 1) + WAIT
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// Waiting for a block, with this many blocks of payments that offer as much before it.
+    Waiting(usize),
+    /// The network has no room for it; it goes out when there is some.
+    Held,
+    /// No block took it and nodes no longer keep it. Its notes are free again.
+    Dropped,
+}
+/// What a wallet shows about one of its [`Outgoing`] payments.
+#[derive(Clone, Debug)]
+pub struct Sending {
+    pub id: Hash,
+    /// None for a payment planned before a restart and signed elsewhere.
+    pub amount: Option<u64>,
+    pub publishes: bool,
+    pub fee: u64,
+    pub time: u64,
+    pub progress: Progress,
+}
+/// Whom a payment signed elsewhere pays, until its plan runs out.
+struct Reserved {
+    until: u64,
+    to: std::sync::Arc<Vec<(String, u64)>>,
 }
 struct Pooled {
     tx: Tx,
@@ -121,7 +181,8 @@ pub struct Ledger {
     rival: Option<Rival>,
     /// Notes planned into payments signed elsewhere, by nullifier, with the last
     /// height at which they are kept for it.
-    reserved: HashMap<Hash, u64>,
+    reserved: HashMap<Hash, Reserved>,
+    outgoing: HashMap<Hash, Outgoing>,
     /// The wallet as it stood at recent blocks, oldest first, so a reorganization scans
     /// only from the last one still on the best chain.
     marks: Vec<(Hash, Wallet)>,
@@ -163,6 +224,7 @@ impl Handle {
                 events: sender,
                 rival: None,
                 reserved: HashMap::new(),
+                outgoing: HashMap::new(),
                 marks: vec![],
             };
             let _ = ready.send(Ok(()));
@@ -232,6 +294,7 @@ impl Ledger {
                 };
                 self.keep(tx.id(self.chain.chain_id()), p);
             }
+            self.look_after();
             match *reorganized {
                 true => self.catch_up(),
                 false => self.scan(block),
@@ -258,46 +321,60 @@ impl Ledger {
             .map(|(id, p)| (*id, p.tx.fee))
             .collect()
     }
-    /// The fee that puts a payment in the next block if nobody offers more meanwhile: the
-    /// minimum unless a whole block of payments is already waiting, and never more than
+    /// What a wallet offers by itself: [`Self::next_fee`], but never more than
     /// [`MAX_FEE_STEPS`] times the minimum.
     pub fn suggested_fee(&self) -> u64 {
+        let most = self.chain.params().min_fee.saturating_mul(MAX_FEE_STEPS);
+        self.next_fee().min(most)
+    }
+    /// The fee that puts a payment in the next block if nobody offers more meanwhile: the
+    /// minimum unless a whole block of payments is already waiting.
+    pub fn next_fee(&self) -> u64 {
         let min = self.chain.params().min_fee;
         let public = self.pool.values().filter(|p| p.public);
         let mut fees: Vec<u64> = public.map(|p| p.tx.fee).collect();
         fees.sort_unstable_by_key(|f| std::cmp::Reverse(*f));
-        let beat = fees.get(MAX_TXS - 1).map_or(min, |f| f.saturating_add(min));
-        beat.min(min.saturating_mul(MAX_FEE_STEPS))
+        fees.get(MAX_TXS - 1).map_or(min, |f| f.saturating_add(min))
     }
-    /// Whether there is room for `tx` among the waiting transactions: none if not,
-    /// otherwise those that must leave for it, if any.
-    fn room(&self, tx: &Tx) -> Option<Vec<Hash>> {
+    /// Full blocks of waiting payments, other than `id`, that offer at least `fee`.
+    pub fn ahead(&self, id: &Hash, fee: u64) -> usize {
+        let before = |(i, p): &(&Hash, &Pooled)| p.public && *i != id && p.tx.fee >= fee;
+        self.pool.iter().filter(before).count() / MAX_TXS
+    }
+    /// The waiting transactions that must leave to make room for `tx`, if it may have it.
+    fn room(&self, tx: &Tx) -> Result<Vec<Hash>, Rejected> {
         let rivals = self.conflicts(tx);
         if !rivals.is_empty() {
             let fees = rivals.iter().fold(0u64, |s, (_, f)| s.saturating_add(*f));
             let outbids = tx.fee >= fees.saturating_mul(REPLACE);
-            return outbids.then(|| rivals.into_iter().map(|(id, _)| id).collect());
+            let leave = || rivals.into_iter().map(|(id, _)| id).collect();
+            return outbids.then(leave).ok_or(Rejected::Unwanted);
         }
         if self.pool.len() < MAX_POOL {
-            return Some(vec![]);
+            return Ok(vec![]);
         }
         // Each step up pays a minimum fee more, so pushing others out is not free.
         let low = self.pool.iter().min_by_key(|(id, p)| (p.tx.fee, **id));
         let (id, low) = low.expect("a full pool");
         let enough = low.tx.fee.saturating_add(self.chain.params().min_fee);
-        (tx.fee >= enough).then(|| vec![*id])
+        (tx.fee >= enough).then(|| vec![*id]).ok_or(Rejected::Full)
     }
     /// Whether `tx` would be taken in if its proof and signature are right; false for one
     /// that waits here already. Cheap, so it comes before the proof is checked.
     pub fn wants(&self, tx: &Tx) -> bool {
         !self.pool.contains_key(&tx.id(self.chain.chain_id()))
-            && self.room(tx).is_some()
+            && self.room(tx).is_ok()
             && self.chain.state.admissible(tx, 0).is_ok()
     }
     /// Applies every admission rule; returns the waiting transactions that must leave.
     /// `proven` when [`Tx::check`] passed already.
     fn admit(&mut self, tx: &Tx, proven: bool) -> Result<Vec<Hash>, Rejected> {
-        let leaves = self.room(tx).ok_or(Rejected::Unwanted)?;
+        // Before the proof, or refusing payments would cost more than making them.
+        let leaves = self.room(tx)?;
+        self.valid(tx, proven)?;
+        Ok(leaves)
+    }
+    fn valid(&mut self, tx: &Tx, proven: bool) -> Result<(), Rejected> {
         let checked = match proven {
             true => self.chain.check_proven_tx(tx),
             false => self.chain.check_tx(tx),
@@ -305,8 +382,7 @@ impl Ledger {
         checked.map_err(|e| match e {
             Invalid::Tx(..) => Rejected::Invalid(e),
             _ => Rejected::Unwanted,
-        })?;
-        Ok(leaves)
+        })
     }
     pub fn submit_tx(&mut self, tx: Tx, public: bool) -> Result<Hash, Rejected> {
         self.submit(tx, public, false)
@@ -330,9 +406,14 @@ impl Ledger {
         }
         Ok(id)
     }
-    /// Every admission rule a node applies, without keeping the transaction.
+    /// Every admission rule a node applies, without keeping the transaction. One that only
+    /// lacks room passed all the others.
     pub fn trial(&mut self, tx: &Tx) -> Result<(), Rejected> {
-        self.admit(tx, false).map(|_| ())
+        let room = self.room(tx).map(|_| ());
+        match room {
+            Err(Rejected::Unwanted) => room,
+            _ => self.valid(tx, false).and(room),
+        }
     }
     /// Key for this wallet's local records, so they open only with the wallet's secrets.
     pub fn record_key(&self) -> Option<frith_core::crypto::Key> {
@@ -639,7 +720,148 @@ impl Ledger {
         sent.filter(|s| s.height >= from).copied().collect()
     }
     fn moving_notes(&self) -> std::collections::HashSet<Hash> {
-        self.pool.values().flat_map(|p| p.tx.nullifiers).collect()
+        let sent = self.outgoing.values().filter(|o| self.current(o));
+        let sent = sent.flat_map(|o| o.tx.nullifiers);
+        let pool = self.pool.values().flat_map(|p| p.tx.nullifiers);
+        pool.chain(sent).collect()
+    }
+    /// Whether some node may still get it into a block.
+    fn current(&self, o: &Outgoing) -> bool {
+        o.taken.is_none() && o.until() >= self.chain.height()
+    }
+    /// Follows a payment this wallet sent, in place of an earlier one it replaces, and
+    /// returns its record; `sent` when the network took it.
+    pub fn follow(&mut self, tx: Tx, to: Option<Vec<(Address, u64)>>, sent: bool) -> Vec<u8> {
+        let height = self.chain.height();
+        let planned = || {
+            let mut plans = tx.nullifiers.iter().filter_map(|n| self.reserved.get(n));
+            plans.next().map(|r| r.to.to_vec())
+        };
+        let o = Outgoing {
+            to: to.map(|t| text(&t)).or_else(planned),
+            tx,
+            time: now(),
+            made: height,
+            sent: sent.then_some(height),
+            missing: None,
+            taken: None,
+        };
+        let record = frith_core::encode(&o);
+        self.track(o);
+        record
+    }
+    /// Follows a payment again from its record; false if it is not one.
+    pub fn resume(&mut self, record: &[u8]) -> bool {
+        let o = frith_core::decode::<Outgoing>(record);
+        o.map(|o| self.track(o)).is_some()
+    }
+    fn track(&mut self, o: Outgoing) {
+        let spends = o.tx.nullifiers;
+        let apart = |e: &Outgoing| !e.tx.nullifiers.iter().any(|n| spends.contains(n));
+        self.outgoing.retain(|_, e| apart(e));
+        self.outgoing.insert(o.tx.id(self.chain.chain_id()), o);
+        self.look_after();
+    }
+    /// Notes which followed payments are in a block or missing from the waiting ones, and
+    /// forgets those buried deep enough.
+    fn look_after(&mut self) {
+        if self.outgoing.is_empty() {
+            return;
+        }
+        let (height, lead) = (self.chain.height(), self.next_fee());
+        self.outgoing.retain(|id, o| {
+            let spent = o.tx.nullifiers.iter().any(|n| self.chain.state.is_spent(n));
+            o.taken = spent.then(|| o.taken.unwrap_or(height));
+            let gone = !self.pool.contains_key(id) && o.tx.fee >= lead;
+            o.missing = gone.then(|| o.missing.unwrap_or(height));
+            o.taken.is_none_or(|h| h + BURIED > height)
+        });
+    }
+    /// The payments followed, whether or not a block holds them yet.
+    pub fn followed(&self) -> Vec<Hash> {
+        self.outgoing.keys().copied().collect()
+    }
+    /// The payments this wallet sent that no block has taken, oldest first.
+    pub fn sending(&self) -> Vec<Sending> {
+        let open = self.outgoing.iter().filter(|(_, o)| o.taken.is_none());
+        let mut all: Vec<_> = open
+            .map(|(id, o)| Sending {
+                id: *id,
+                amount: o.to.as_ref().map(|t| t.iter().map(|(_, v)| *v).sum()),
+                publishes: !o.tx.publish.is_empty(),
+                fee: o.tx.fee,
+                time: o.time,
+                progress: match self.pool.contains_key(id) {
+                    true => Progress::Waiting(self.ahead(id, o.tx.fee)),
+                    false if self.current(o) => Progress::Held,
+                    false => Progress::Dropped,
+                },
+            })
+            .collect();
+        all.sort_by_key(|s| (s.time, s.id));
+        all
+    }
+    /// A payment of this wallet to send now: the network had no room for it or lost it, and
+    /// has some now. One it may still hold is not sent again, which would tell the next
+    /// node whose it is.
+    pub fn due(&self) -> Option<Tx> {
+        let height = self.chain.height();
+        let lost = |o: &&Outgoing| {
+            let gone = o.missing.is_some_and(|h| h + LOST <= height);
+            let fresh = o.taken.is_none() && o.made + WAIT >= height;
+            fresh && (o.sent.is_none() || gone) && self.wants(&o.tx)
+        };
+        let due = self.outgoing.values().filter(lost);
+        due.min_by_key(|o| o.made).map(|o| o.tx.clone())
+    }
+    /// Records that the network took a payment that was [`Self::due`].
+    pub fn went_out(&mut self, id: &Hash) -> Option<Vec<u8>> {
+        let height = self.chain.height();
+        let o = self.outgoing.get_mut(id)?;
+        (o.sent, o.missing) = (Some(height), None);
+        Some(frith_core::encode(o))
+    }
+    /// The fee for the payment `id` made again: enough to lead the queue, and to replace it
+    /// where it still waits.
+    pub fn faster_fee(&self, id: &Hash) -> Result<u64, wallet::Error> {
+        let o = self.outgoing.get(id).filter(|o| o.taken.is_none());
+        let o = o.ok_or(wallet::Error::Unknown)?;
+        let replaces = match (self.current(o), o.sent) {
+            (true, Some(_)) => o.tx.fee.saturating_mul(REPLACE),
+            (true, None) => o.tx.fee,
+            (false, _) => 0,
+        };
+        let publishes = match o.tx.publish.is_empty() {
+            true => 0,
+            false => self.chain.params().min_fee.saturating_mul(PUBLISH_FEES),
+        };
+        Ok(self.next_fee().max(replaces).max(publishes))
+    }
+    /// The payment `id` again at [`Self::faster_fee`], and whom it pays. It spends the same
+    /// notes, so only one of the two can ever count.
+    pub fn faster(&self, id: &Hash) -> Result<(Tx, Vec<(Address, u64)>), wallet::Error> {
+        let (first, to, fee) = self.again(id)?;
+        let tx = self.with_wallet(|w, v| w.pay_again(v, &first, &to, fee))?;
+        Ok((tx, to))
+    }
+    /// [`Self::faster`], planned for a signer elsewhere.
+    pub fn plan_faster(&mut self, id: &Hash) -> Result<Request, wallet::Error> {
+        let (first, to, fee) = self.again(id)?;
+        let request = self.with_wallet(|w, v| w.request_again(v, &first, &to, fee))?;
+        self.reserve(&request);
+        Ok(request)
+    }
+    #[allow(clippy::type_complexity)]
+    fn again(&self, id: &Hash) -> Result<([Hash; 2], Vec<(Address, u64)>, u64), wallet::Error> {
+        let fee = self.faster_fee(id)?;
+        let o = self.outgoing.get(id).ok_or(wallet::Error::Unknown)?;
+        let to = o.to.as_ref().ok_or(wallet::Error::Unknown)?;
+        let to = to.iter().map(|(a, v)| Ok((a.parse()?, *v)));
+        Ok((
+            o.tx.nullifiers,
+            to.collect::<Result<_, wallet::Error>>()?,
+            fee,
+        ))
     }
     /// Spendable and not-yet-mature amounts. Notes in a payment that waits for a block are
     /// not spendable: see [`Self::moving`].
@@ -664,7 +886,7 @@ impl Ledger {
         let wallet = self.wallet.as_ref().ok_or(wallet::Error::KeyMissing)?;
         let used = self.moving_notes();
         let height = self.chain.height();
-        let planned = |n: &Hash| self.reserved.get(n).is_some_and(|e| *e >= height);
+        let planned = |n: &Hash| self.reserved.get(n).is_some_and(|r| r.until >= height);
         let spent = |n: &Hash| self.chain.state.is_spent(n) || used.contains(n) || planned(n);
         f(
             wallet,
@@ -747,11 +969,15 @@ impl Ledger {
     }
     fn reserve(&mut self, request: &Request) {
         let height = self.chain.height();
-        self.reserved.retain(|_, until| *until >= height);
+        self.reserved.retain(|_, r| r.until >= height);
+        // The last output is this wallet's change.
+        let paid = request.outputs.len().saturating_sub(1);
+        let to = std::sync::Arc::new(request.outputs[..paid].to_vec());
         if let Some(w) = &self.wallet {
             for p in &request.inputs {
                 if let Some(o) = w.notes.iter().find(|o| o.position == p.position) {
-                    self.reserved.insert(o.nullifier, height + WAIT);
+                    let (until, to) = (height + WAIT, to.clone());
+                    self.reserved.insert(o.nullifier, Reserved { until, to });
                 }
             }
         }
@@ -776,6 +1002,35 @@ impl Ledger {
         self.with_wallet(|w, v| w.pay(v, to, amount, fee))
     }
 }
+#[cfg(test)]
+impl Ledger {
+    /// Fills the pool with stand-ins for checked transactions: other notes, another fee,
+    /// the same proof. With a count of 0 it empties it.
+    pub(crate) fn crowd(&mut self, tx: &Tx, count: usize, fee: impl Fn(usize) -> u64) {
+        if count == 0 {
+            self.pool.clear();
+        }
+        for i in 0..count {
+            let mut t = tx.clone();
+            let fresh = || frith_core::digest_bytes(&frith_shield::hash::random_digest());
+            (t.fee, t.nullifiers) = (fee(i), [fresh(), fresh()]);
+            let (id, until) = (t.id(self.chain.chain_id()), u64::MAX);
+            let public = true;
+            self.pool.insert(
+                id,
+                Pooled {
+                    tx: t,
+                    public,
+                    until,
+                },
+            );
+        }
+    }
+}
+/// Recipients as a record keeps them.
+fn text(to: &[(Address, u64)]) -> Vec<(String, u64)> {
+    to.iter().map(|(a, v)| (a.to_string(), *v)).collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -797,6 +1052,7 @@ mod tests {
             events: broadcast::channel(16).0,
             rival: None,
             reserved: HashMap::new(),
+            outgoing: HashMap::new(),
             marks: vec![],
         };
         let mut h = Hasher::new(p.pow, false);
@@ -819,22 +1075,8 @@ mod tests {
         let tx = l.create(&to, 500, 10).unwrap();
         (l, tx)
     }
-    /// Stands in for checked transactions: other notes, another fee, the same proof.
     fn fill(l: &mut Ledger, tx: &Tx, count: usize, fee: impl Fn(usize) -> u64) {
-        for i in 0..count {
-            let mut t = tx.clone();
-            let fresh = || frith_core::digest_bytes(&frith_shield::hash::random_digest());
-            (t.fee, t.nullifiers) = (fee(i), [fresh(), fresh()]);
-            let id = t.id(l.chain.chain_id());
-            l.pool.insert(
-                id,
-                Pooled {
-                    tx: t,
-                    public: true,
-                    until: u64::MAX,
-                },
-            );
-        }
+        l.crowd(tx, count, fee);
     }
 
     #[test]
@@ -842,8 +1084,8 @@ mod tests {
         let (mut l, tx) = ledger();
         fill(&mut l, &tx, MAX_POOL, |i| 10 + i as u64);
         // The same fee as the lowest, or just above it, is not worth a place.
-        assert_eq!(l.submit_tx(tx.clone(), true), Err(Rejected::Unwanted));
-        assert_eq!(l.trial(&tx), Err(Rejected::Unwanted));
+        assert_eq!(l.submit_tx(tx.clone(), true), Err(Rejected::Full));
+        assert_eq!(l.trial(&tx), Err(Rejected::Full));
         let to = Secrets::generate().address().unwrap();
         let better = l.create(&to, 500, 20).unwrap();
         let id = l.submit_tx(better, true).unwrap();
@@ -851,14 +1093,22 @@ mod tests {
         assert!(l.pool.contains_key(&id));
         assert_eq!(l.pool.values().filter(|p| p.tx.fee == 10).count(), 0);
     }
-    /// Solves and adds a block paying `miner`.
+    /// Solves and adds an empty block paying `miner`.
     fn mine(l: &mut Ledger, miner: Hash) -> Block {
+        mine_with(l, miner, &[])
+    }
+    /// The same with every waiting transaction.
+    fn mine_all(l: &mut Ledger, miner: Hash) -> Block {
+        let txs: Vec<Tx> = l.pool.values().map(|p| p.tx.clone()).collect();
+        mine_with(l, miner, &txs)
+    }
+    fn mine_with(l: &mut Ledger, miner: Hash, txs: &[Tx]) -> Block {
         let p = l.chain.params().clone();
         let height = l.chain.height();
         let time = p.genesis_time + (height + 1) * p.spacing;
         let lane = (height % LANES as u64) as u8;
         let payouts = |r| vec![(miner, r)];
-        let mut b = l.chain.template(lane, &[], time, &payouts).unwrap();
+        let mut b = l.chain.template(lane, txs, time, &payouts).unwrap();
         let (mut h, seed) = (Hasher::new(p.pow, false), l.chain.next_seed());
         while h.hash(lane, &seed, &frith_core::encode(&b.header)).unwrap() > b.header.target {
             b.header.nonce += 1;
@@ -930,6 +1180,127 @@ mod tests {
         ));
         assert!(l.has_tx(&second));
     }
+    /// A payment made while the network is full waits in this wallet, keeps its notes, goes
+    /// out once there is room, and can be sped up without ever paying twice.
+    #[test]
+    fn a_payment_outlasts_a_full_network() {
+        let (mut l, tx) = ledger();
+        let miner = Secrets::generate().address().unwrap().owner;
+        let to = vec![(Secrets::generate().address().unwrap(), 500)];
+        let funds = l.balance().0;
+        fill(&mut l, &tx, MAX_POOL, |_| 70);
+        let first = l.create_many(&to, 10).unwrap();
+        let id = first.id(l.chain.chain_id());
+        assert_eq!(l.trial(&first), Err(Rejected::Full));
+        assert_eq!(l.submit_tx(first.clone(), false), Err(Rejected::Full));
+        let progress = |l: &Ledger| l.sending().iter().map(|s| s.progress).collect::<Vec<_>>();
+        l.follow(first.clone(), Some(to.clone()), false);
+        assert_eq!(progress(&l), [Progress::Held]);
+        assert!(l.balance().0 < funds && l.moving() > 0 && l.due().is_none());
+        // Faster: the same notes and recipient, at a fee that leads the queue.
+        let shared = |a: &Tx, b: &Tx| a.nullifiers.iter().any(|n| b.nullifiers.contains(n));
+        let (second, whom) = l.faster(&id).unwrap();
+        assert_eq!((second.fee, &whom), (80, &to));
+        assert!(shared(&first, &second));
+        // It goes out by itself when there is room again, also after a restart.
+        l.pool.clear();
+        assert_eq!(l.due(), Some(first.clone()));
+        l.submit_tx(first.clone(), true).unwrap();
+        let record = l.went_out(&id).unwrap();
+        assert_eq!(progress(&l), [Progress::Waiting(0)]);
+        (l.pool, l.outgoing) = Default::default();
+        assert_eq!(l.balance().0, funds);
+        assert!(l.resume(&record) && !l.resume(&record[1..]));
+        assert_eq!(
+            (l.followed(), progress(&l)),
+            (vec![id], vec![Progress::Held])
+        );
+        assert!(l.balance().0 < funds);
+        // Others may hold it still: only blocks that had room but lack it say otherwise.
+        for _ in 0..LOST {
+            assert_eq!(l.due(), None);
+            mine(&mut l, miner);
+        }
+        assert_eq!(l.due(), Some(first.clone()));
+        l.submit_tx(first.clone(), true).unwrap();
+        l.went_out(&id).unwrap();
+        assert_eq!(l.due(), None);
+        // The faster one takes its place, here and among the payments followed.
+        assert_eq!(l.faster_fee(&id), Ok(20));
+        let faster = l.submit_tx(second.clone(), true).unwrap();
+        l.follow(second.clone(), Some(whom), true);
+        assert!(!l.has_tx(&id) && l.followed() == [faster]);
+        assert!(matches!(l.faster(&id), Err(wallet::Error::Unknown)));
+        // Lost and never taken: its notes come free, and it can still be made again.
+        l.pool.clear();
+        for _ in 0..=WAIT + 1 {
+            assert_eq!(progress(&l), [Progress::Held]);
+            mine(&mut l, miner);
+        }
+        assert_eq!(progress(&l), [Progress::Dropped]);
+        assert!(l.due().is_none() && l.moving() == 0);
+        let (third, _) = l.faster(&faster).unwrap();
+        assert!(third.fee == 10 && shared(&third, &second));
+        // A block that takes any one of them ends it for all.
+        l.submit_tx(third, true).unwrap();
+        mine_all(&mut l, miner);
+        assert!(l.sending().is_empty() && l.moving() == 0);
+        assert_eq!(
+            l.sent(0).iter().map(|s| s.amount).collect::<Vec<_>>(),
+            [500]
+        );
+        assert!(l.faster(&faster).is_err());
+        assert_eq!(l.submit_tx(first, true), Err(Rejected::Unwanted));
+        assert_eq!(
+            l.followed(),
+            [faster],
+            "a reorganization could bring it back"
+        );
+        for _ in 0..BURIED {
+            mine(&mut l, miner);
+        }
+        assert!(l.followed().is_empty());
+    }
+    /// Refusing a payment for lack of room must cost a node no proof check, but the payer's
+    /// own trial still finds a bad one.
+    #[test]
+    fn a_full_pool_refuses_before_checking_the_proof() {
+        let (mut l, tx) = ledger();
+        fill(&mut l, &tx, MAX_POOL, |_| 70);
+        let mut bad = tx.clone();
+        bad.proof.clear();
+        assert_eq!(l.submit_tx(bad.clone(), true), Err(Rejected::Full));
+        assert!(matches!(l.trial(&bad), Err(Rejected::Invalid(_))));
+        assert_eq!(l.trial(&tx), Err(Rejected::Full));
+    }
+    /// A payment signed elsewhere is sped up the same way, with a second plan to sign.
+    #[test]
+    fn a_payment_signed_elsewhere_can_be_planned_again() {
+        let (mut l, _) = ledger();
+        let to = vec![(Secrets::generate().address().unwrap(), 500)];
+        let sign = |l: &Ledger, r: &Request| {
+            let w = l.wallet.as_ref().unwrap();
+            w.sign_request(l.chain.params(), r).unwrap()
+        };
+        let plan = l.plan(&to, 10).unwrap();
+        let first = sign(&l, &plan);
+        let id = l.submit_tx(first, true).unwrap();
+        let first = l.public_tx(&id).unwrap();
+        l.follow(first.clone(), None, true);
+        assert_eq!(l.sending()[0].amount, Some(500));
+        let plan = l.plan_faster(&id).unwrap();
+        assert_eq!((plan.fee, plan.outputs[0].1), (20, 500));
+        let second = sign(&l, &plan);
+        assert!(
+            second
+                .nullifiers
+                .iter()
+                .any(|n| first.nullifiers.contains(n))
+        );
+        let faster = l.submit_tx(second.clone(), true).unwrap();
+        l.follow(second, None, true);
+        assert!(!l.has_tx(&id) && l.followed() == [faster]);
+    }
     /// A payment that no block takes is dropped, which frees its notes; so does a plan that
     /// nobody signs. Both outlast the same number of blocks.
     #[test]
@@ -958,7 +1329,7 @@ mod tests {
         let mut t = tx.clone();
         let fresh = || frith_core::digest_bytes(&frith_shield::hash::random_digest());
         (t.fee, t.nullifiers) = (fee, [fresh(), fresh()]);
-        for v in l.room(&t)? {
+        for v in l.room(&t).ok()? {
             l.pool.remove(&v);
         }
         let id = t.id(l.chain.chain_id());
@@ -1021,6 +1392,8 @@ mod tests {
         assert!(offer(&mut l, &tx, fee).is_some());
         fill(&mut l, &tx, MAX_TXS, |_| 1_000_000);
         assert_eq!(l.suggested_fee(), 10 * MAX_FEE_STEPS);
+        assert_eq!(l.next_fee(), 1_000_010);
+        assert_eq!(l.ahead(&Hash::ZERO, 10 * MAX_FEE_STEPS), 1);
         let p = Params::testnet([Hash::ZERO; 3]);
         let coins = |fee: u64| fee as f64 / frith_core::params::COIN as f64;
         let per_day = 24 * 86_400 / p.spacing;

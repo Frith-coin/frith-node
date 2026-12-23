@@ -31,10 +31,12 @@ node's data folder.
   fee is per transaction, not per byte, so a batch payment costs one fee. While a full
   block of payments is waiting the wallet offers more, at most 50 minimum fees; `status`
   and the Mesh metadata give it as `suggested_fee`, and every preview shows the fee used.
+  `next_fee` in `status` has no such limit: it goes ahead of everything waiting now. See
+  [A busy network](#a-busy-network).
 - A signed transaction has no expiry. Nodes drop one that no block took within 72 blocks
   (about 8 hours), and its notes can be spent again, but a kept copy stays valid until they
-  are. Pay a customer again only with a payment that spends one of the same notes, or after
-  checking `received` and `block` that the first did not confirm.
+  are. To pay a customer again, use `faster TXID`, which spends the same notes. A new `pay`
+  could reach them twice.
 - Blocks come every 7 minutes on average, across three proof-of-work lanes.
 
 ## Running a node
@@ -358,7 +360,8 @@ frith-sdk ctl DIR json confirm CODE
 - The preview builds the transaction, runs every rule a node would apply, and returns a
   `code`, the fee, the total and `tells_exchange_sender`. Nothing has been sent at this
   point.
-- `confirm CODE` within 10 minutes sends it and returns `{"sent": ["TXID"]}`.
+- `confirm CODE` within 10 minutes sends it and returns
+  `{"sent": ["TXID"], "waits_for_room": false}`.
 - A transaction spends at most two notes, so a payout larger than the two largest notes
   fails with `Funds`. Consolidate first by paying the wallet's own address.
 - Paying another exchange's `frithx1` address tells that exchange this wallet is the
@@ -366,6 +369,32 @@ frith-sdk ctl DIR json confirm CODE
 
 A batch is about 526 KB in all, against about 482 KB for a single payment, so batching
 saves both fees and block space.
+
+### A busy network
+
+A block holds 60 transactions, and a node keeps 300 waiting ones, the highest fees first.
+
+```
+frith-sdk ctl DIR json sending                       # withdrawals no block has yet
+frith-sdk ctl DIR json pay-many FILE fee 0.08        # choose the fee
+frith-sdk ctl DIR json faster TXID                   # preview it again at a higher fee
+```
+
+- A preview gives `blocks_before`, the full blocks of others that offer as much or more, and
+  `next_fee`, which goes before them. `fee COINS` after `pay` or `pay-many` sets the fee. One
+  below the minimum, or over ten times `next_fee`, is refused.
+- When every place is taken by higher fees, the preview and `confirm` say `"waits_for_room":
+  true`. The node keeps the payment, also over a restart, and sends it when there is room. It
+  keeps up to 60 such payments.
+- `sending` gives each payment's `state`: `waiting` for a block, `held` until there is room, or
+  `dropped` when no block took it in time. The coins of a dropped payment can be spent again.
+- `faster TXID` previews the same payment at the higher of `next_fee` and twice its fee;
+  `confirm` sends it. It spends the same notes, so only one of the two can ever count, and it
+  has a new transaction id. It works for `dropped` payments too.
+- With offline signing, `request plan.frq faster TXID` plans it for the signer. The node must
+  have made the first plan since it started, or have sent the payment before.
+- `sending` needs only `control-read.seed`; `faster` needs `control-wallet.seed`, and its whole
+  fee counts toward `control-wallet.limit`.
 
 ## Cold storage
 

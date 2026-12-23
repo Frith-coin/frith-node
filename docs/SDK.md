@@ -29,6 +29,11 @@ let tx = signer.sign(reviewed.authorize(&typed_code)?)?;
 let id = node.submit(&tx).await?;
 ```
 
+On a busy network, `Node::sending` lists the payments no block has yet, `Node::plan_with_fee`
+sets the fee, and `Node::plan_faster` plans a waiting payment again at a higher one. Both spend
+the same coins, so only one of the two can ever count. `Node::submit` keeps a payment that finds
+the network full and sends it when there is room.
+
 Other calls: `Node::status` (height, sync, minimum and current fee, warnings such as slow mining or
 a competing branch), `Node::received` (amount, depth, `settled`, reference and, for
 exchange addresses only, the sender), `Node::validate` (full and short addresses),

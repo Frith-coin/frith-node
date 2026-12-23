@@ -872,14 +872,53 @@ impl Wallet {
     }
     fn publish_plan<'a>(&'a self, v: &View, fee: u64) -> Result<Plan<'a>, Error> {
         let notes = Self::select_one_address(self.unspent(v.spent), fee)?;
-        let total: u64 = notes.iter().map(|n| n.note.value).sum();
-        let me = self.secrets.address()?;
-        Ok(Plan {
-            notes,
-            publish: me.published(),
-            outputs: vec![(me, total - fee)],
-            fee,
-        })
+        self.plan(notes, &[], fee)
+    }
+    /// Makes a payment again with another fee; an empty `to` publishes this wallet's address.
+    /// It spends every note whose nullifier is in `first`, so the chain can take only one of
+    /// the two, and one more note if the new fee needs it.
+    pub fn pay_again(
+        &self,
+        v: &View,
+        first: &[Hash],
+        to: &[(Address, u64)],
+        fee: u64,
+    ) -> Result<Tx, Error> {
+        let plan = self.plan_again(v, first, to, fee)?;
+        self.build(v, plan)
+    }
+    /// [`Wallet::pay_again`], planned for a signer elsewhere.
+    pub fn request_again(
+        &self,
+        v: &View,
+        first: &[Hash],
+        to: &[(Address, u64)],
+        fee: u64,
+    ) -> Result<Request, Error> {
+        let plan = self.plan_again(v, first, to, fee)?;
+        self.request(v, plan)
+    }
+    fn plan_again<'a>(
+        &'a self,
+        v: &View,
+        first: &[Hash],
+        to: &[(Address, u64)],
+        fee: u64,
+    ) -> Result<Plan<'a>, Error> {
+        let mut notes = self.unspent(&|n| !first.contains(n));
+        let address = notes.first().ok_or(Error::Unknown)?.origin.address;
+        let held: u64 = notes.iter().map(|n| n.note.value).sum();
+        let missing = self.need(to, fee)?.saturating_sub(held);
+        if missing > 0 {
+            let more = self.unspent(v.spent).into_iter().filter(|n| {
+                n.origin.address == address
+                    && n.note.value >= missing
+                    && !first.contains(&n.nullifier)
+            });
+            let more = more.min_by_key(|n| n.note.value);
+            notes.push(more.filter(|_| notes.len() == 1).ok_or(Error::Funds)?);
+        }
+        self.plan(notes, to, fee)
     }
     fn pay_plan<'a>(
         &'a self,
@@ -887,10 +926,16 @@ impl Wallet {
         to: &[(Address, u64)],
         fee: u64,
     ) -> Result<Plan<'a>, Error> {
-        if to.is_empty()
-            || to.len() >= BATCH
-            || to.iter().any(|(_, a)| *a == 0 || *a > MAX_VALUE)
-            || fee > MAX_VALUE
+        if to.is_empty() {
+            return Err(Error::Amount);
+        }
+        let need = self.need(to, fee)?;
+        let notes = Self::select_one_address(self.unspent(v.spent), need)?;
+        self.plan(notes, to, fee)
+    }
+    /// What paying `to` takes from the wallet, if it may be paid at all.
+    fn need(&self, to: &[(Address, u64)], fee: u64) -> Result<u64, Error> {
+        if to.len() >= BATCH || to.iter().any(|(_, a)| *a == 0 || *a > MAX_VALUE) || fee > MAX_VALUE
         {
             return Err(Error::Amount);
         }
@@ -902,16 +947,30 @@ impl Wallet {
             .try_fold(0u64, |s, (_, a)| s.checked_add(*a))
             .filter(|s| *s <= MAX_VALUE)
             .ok_or(Error::Amount)?;
-        let need = amount.checked_add(fee).ok_or(Error::Amount)?;
-        let notes = Self::select_one_address(self.unspent(v.spent), need)?;
+        amount.checked_add(fee).ok_or(Error::Amount)
+    }
+    /// Pays `to` from `notes` and returns the rest to this wallet; with nobody to pay, it
+    /// publishes this wallet's address.
+    fn plan<'a>(
+        &self,
+        notes: Vec<&'a Owned>,
+        to: &[(Address, u64)],
+        fee: u64,
+    ) -> Result<Plan<'a>, Error> {
         let total: u64 = notes.iter().map(|n| n.note.value).sum();
+        let change = total.checked_sub(self.need(to, fee)?).ok_or(Error::Funds)?;
+        let me = self.secrets.address()?;
+        let publish = match to.is_empty() {
+            true => me.published(),
+            false => vec![],
+        };
         let mut outputs = to.to_vec();
-        outputs.push((self.secrets.address()?, total - need));
+        outputs.push((me, change));
         Ok(Plan {
             notes,
             outputs,
             fee,
-            publish: vec![],
+            publish,
         })
     }
     fn build(&self, v: &View, plan: Plan) -> Result<Tx, Error> {
@@ -1248,6 +1307,49 @@ mod tests {
             assert!(plan.notes.iter().all(|n| n.note.value > 1));
         }
         println!("three plans among 5,000 dust notes: {:?}", start.elapsed());
+    }
+
+    /// Paid again, a payment spends the same notes whatever else the wallet holds, so nobody
+    /// is paid twice; a fee those notes cannot cover takes one more, or is refused.
+    #[test]
+    fn a_payment_made_again_spends_the_same_notes() {
+        let p = Params::test([Hash::ZERO, Hash([1; 48]), Hash([2; 48])]);
+        let (w, tree) = holding(&p, Secrets::generate(), &[1_000, 30, 1_000, 5_000]);
+        let v = View {
+            params: &p,
+            tree: &tree,
+            spent: &|_| false,
+        };
+        let to = [(Secrets::generate().address().unwrap(), 900)];
+        let spends = |tx: &Tx| -> Vec<u32> {
+            tx.check(&p, &p.chain_id()).unwrap();
+            let own = w
+                .notes
+                .iter()
+                .filter(|n| tx.nullifiers.contains(&n.nullifier));
+            own.map(|n| n.position).collect()
+        };
+        let first = w.pay_many(&v, &to, 10).unwrap();
+        let used = spends(&first);
+        assert_eq!(used.len(), 1);
+        let again = |tx: &Tx, fee| w.pay_again(&v, &tx.nullifiers, &to, fee);
+        assert_eq!(spends(&again(&first, 100).unwrap()), used);
+        // 900 and 120 need 20 more than the first note: the smallest that has it is added.
+        let second = again(&first, 120).unwrap();
+        assert_eq!(second.fee, 120);
+        let mut both = [used.clone(), vec![1]].concat();
+        both.sort_unstable();
+        assert_eq!(spends(&second), both);
+        assert_eq!(spends(&again(&second, 130).unwrap()), both);
+        assert!(matches!(again(&second, 131), Err(Error::Funds)));
+        assert!(matches!(
+            w.pay_again(&v, &[Hash::ZERO], &to, 10),
+            Err(Error::Unknown)
+        ));
+        let published = w.publish(&v, 100).unwrap();
+        let dearer = w.pay_again(&v, &published.nullifiers, &[], 200).unwrap();
+        assert!(!dearer.publish.is_empty() && dearer.publish == published.publish);
+        assert_eq!(spends(&dearer), spends(&published));
     }
 
     #[test]
