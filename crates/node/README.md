@@ -43,3 +43,10 @@ A node holds no coins and earns none.
 The chain grows by up to 6.2 GB a day if every block is full. It is stored in
 `%APPDATA%\Frith\node` or `~/.frith/node`; on the test network in `Frith-test` or
 `.frith-test`.
+
+## Report a problem
+
+Open an [issue](https://github.com/Frith-coin/frith-node/issues). Say what you did, what happened and
+which system you use. Never post your secret words, your password, `wallet.key` or a `.seed`
+file. Report security problems privately, on the
+[Security](https://github.com/Frith-coin/frith-node/security) tab.

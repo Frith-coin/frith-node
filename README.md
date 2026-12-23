@@ -91,6 +91,13 @@ More in [Security and known limits](docs/SECURITY.md).
 - [For pools](docs/POOL_PROTOCOL.md)
 - [For exchanges](docs/EXCHANGE_INTEGRATION.md)
 
+## Report a problem
+
+Open an issue in the repository of the program: [wallet](https://github.com/Frith-coin/frith-wallet/issues),
+[miner](https://github.com/Frith-coin/frith-miner/issues), [node](https://github.com/Frith-coin/frith-node/issues)
+or [developer toolkit](https://github.com/Frith-coin/frith-sdk/issues). Never post your secret words, your
+password, `wallet.key` or a `.seed` file. Report security problems privately, on the Security tab.
+
 ## Build
 
 ```sh

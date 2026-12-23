@@ -25,4 +25,4 @@ Frith has not been independently audited. Test coins have no value.
 ## Report a problem
 
 Please report security problems privately, with "Report a vulnerability" on the Security tab
-of the repository, and not in a public issue.
+of the repository, and not in a public issue. For everything else, open an issue.
