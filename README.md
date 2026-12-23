@@ -84,6 +84,7 @@ Run the tests with `cargo test --workspace --release --locked`.
 
 ## Documents
 
+- [White paper](docs/frith.pdf)
 - [How Frith works, in detail](docs/PROTOCOL.md)
 - [Security and known limits](docs/SECURITY.md)
 - [For developers](docs/SDK.md)
