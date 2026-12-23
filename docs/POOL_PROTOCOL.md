@@ -37,7 +37,7 @@ The message types and checks are in `crates/node/src/mining.rs`, the public pool
 | Worker | `Join { owner, lane, seen }` | Pay my shares to this owner key; send jobs for this lane (0 RandomX, 1 Argon2id, 2 Autolykos). `seen` is the last PPS+ payment already proved to this worker, if any; later ones are proved again after the first job |
 | Pool | `Welcome { policy, prefix, servers }` | The signed fee policy, a nonce prefix (its top 24 bits start every nonce from this worker, which chooses the other 40 bits; its low 8 bits are zero), and every address that answers for this pool's identity (at most 16) |
 | Pool | `Job(Job)` | A block template: header, seed, share target, payouts, the hash of each whole transaction (`Tx::content`, with proof and signature), the share weights used, and the pool's current block target in every lane |
-| Worker | `Shares([(job, nonce)])` | Every two seconds, the nonces found since the last one whose hashes meet their job's share target, also for a job that has been replaced since; empty if none, at most 64 |
+| Worker | `Shares([(job, nonce)])` | Every two seconds, the nonces found since the last one whose hashes meet their job's share target, also for a job that has been replaced since; empty if none, at most 64. `frith-miner` drops the ones it has not sent when a job for a new block arrives |
 | Pool | `Accepted([{ job, block, credited }])` | At once after every `Shares`, before checking it: the shares counted since the last answer. `block` if one was a block that joined the best chain; under PPS+, `credited` is the owner's total earnings including that share |
 | Pool | `Found { job, nonce, seq }` | PPS+: the pool found a block, solved by `nonce` on `job`; `seq` numbers the payment it made |
 
@@ -135,8 +135,8 @@ servers under one identity, and a worker that knows the identity reaches whichev
 - the pool names its servers in `Welcome`; the list arrives over the channel its identity
   opened, so it needs no other signature. Public pools also sign it into their listing;
 - `frith-miner` keeps each pool's list in `pool-servers.txt` and accepts the pool's ID
-  alone once a list is known. It tries the servers in turn: one that cannot be reached, or
-  that fails the identity proof, is passed over, not accused;
+  alone once a list is known. It tries the servers in turn: one that does not answer
+  within 90 seconds, or that fails the identity proof, is passed over, not accused;
 - a front server can hold only the identity and pass each worker connection, message for
   message, to the server that keeps the books, so under PPS+ a miner's balance never splits
   between servers and that server's own address stays private.

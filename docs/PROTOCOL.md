@@ -113,6 +113,10 @@ a block. See [POOL_PROTOCOL.md](POOL_PROTOCOL.md).
 Nodes are Tor onion services and connect only to each other's onion addresses. Both sides build a
 path of relays and meet at a relay in the middle, so neither learns the other's internet address.
 
+**Calling again.** Sometimes a node can't build its path to that relay, and it has no way to tell the
+caller. So a node tries up to eight times, and a caller without an answer calls again every 15 seconds,
+with at most three calls open.
+
 **Encryption inside Tor.** Every connection is encrypted again, because Tor's own encryption is not
 safe against quantum computers:
 

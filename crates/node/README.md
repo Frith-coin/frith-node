@@ -72,6 +72,11 @@ from a terminal like this, and it uses bridges only:
 The chain grows by up to 6.2 GB a day if every block is full. It is stored in
 `%APPDATA%\Frith\node` or `~/.frith/node`.
 
+## Update
+
+Stop the node, copy the files of the new download over the old ones and start it again. It keeps its
+blocks. If you added lines to `bridges.txt`, keep your copy.
+
 ## How it is protected
 
 The node accepts connections only through Tor and shows nobody your internet address. Inside Tor every
