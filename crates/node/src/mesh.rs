@@ -702,7 +702,7 @@ impl Link {
     async fn connect(&self) -> Result<Pair<Stream>> {
         let stream = self
             .transport
-            .dial(&self.server.host, self.server.port)
+            .reach(&self.server.host, self.server.port)
             .await?;
         channel::connect(stream, &self.chain, &self.server.id, Some(&self.me)).await
     }

@@ -1353,7 +1353,7 @@ async fn outbound(shared: &Arc<Shared>, peer: &PeerAddr) -> Result<channel::Pair
     let ready = shared.tickets.lock().expect("tickets").remove(&peer.id);
     let mut learned = None;
     let attempt = async {
-        let stream: Stream = shared.transport.dial(&peer.host, peer.port).await?;
+        let stream: Stream = shared.transport.reach(&peer.host, peer.port).await?;
         let (chain, id) = (&shared.chain, &peer.id);
         channel::connect_with(stream, chain, id, None, ready, &mut learned).await
     };

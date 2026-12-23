@@ -179,6 +179,29 @@ pub const DIRECT_WAIT: Duration = Duration::from_secs(60);
 pub(crate) const RETRY_ACCEPT: Duration = Duration::from_millis(100);
 const BRIDGE_WAIT: Duration = Duration::from_secs(180);
 const LONG_WAIT: Duration = Duration::from_secs(600);
+/// Most calls [`Transport::reach`] keeps open at once, and the time between them. An
+/// answered call mostly takes 5 to 11 seconds.
+const CALLS: usize = 3;
+const CALL_AGAIN: Duration = match cfg!(test) {
+    true => Duration::from_millis(50),
+    false => Duration::from_secs(15),
+};
+/// Ways an onion service tries back to a caller. Tor's own 2 are too few for a node: its
+/// many circuits teach Tor to give up on each within a second or two.
+const ANSWER_TRIES: i32 = 8;
+/// Makes the same call again while there is no answer; the first success wins.
+async fn insist<T, F: Future<Output = Result<T>>>(call: impl Fn() -> F) -> Result<T> {
+    let mut calls = futures::stream::FuturesUnordered::new();
+    let mut again = tokio::time::interval(CALL_AGAIN);
+    loop {
+        tokio::select! {
+            _ = again.tick(), if calls.len() < CALLS => calls.push(call()),
+            Some(end) = calls.next() => if end.is_ok() || calls.is_empty() {
+                return end;
+            },
+        }
+    }
+}
 /// Configuration with `lines` as bridges, all served by `lyrebird`.
 fn bridged(mut builder: TorClientConfigBuilder, lines: &[String]) -> Result<TorClientConfig> {
     let mut kinds: Vec<String> = vec![];
@@ -282,10 +305,13 @@ impl Transport {
             close_to_others(directory, true);
         }
         let base = || {
-            TorClientConfigBuilder::from_directories(
+            let mut b = TorClientConfigBuilder::from_directories(
                 directory.join("state"),
                 directory.join("cache"),
-            )
+            );
+            b.override_net_params()
+                .insert("hs_service_max_rdv_failures".into(), ANSWER_TRIES);
+            b
         };
         let direct = base().build().map_err(other)?;
         let bridged = match bridges.is_empty() {
@@ -421,6 +447,12 @@ impl Transport {
                 Ok(Box::new(stream.map_err(other)?))
             }
         }
+    }
+    /// [`Self::dial`] for an address that should be there: calls again on other circuits
+    /// while there is no answer. An onion service that cannot build its way back to a caller
+    /// has no means to say so, and Tor alone waits minutes before it asks again.
+    pub async fn reach(&self, host: &str, port: u16) -> Result<Stream> {
+        insist(|| self.dial(host, port)).await
     }
     /// `name` selects a persistent onion identity; loopback picks a free port.
     pub async fn listen(&self, name: &str) -> Result<Listener> {
@@ -565,6 +597,28 @@ fn forget_meetings(state: &Path, period: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn an_unanswered_call_is_made_again_and_a_refused_one_ends() {
+        let made = std::cell::Cell::new(0);
+        let call = || {
+            made.set(made.get() + 1);
+            let n = made.get();
+            async move {
+                match n {
+                    1 => std::future::pending().await,
+                    _ => Ok(n),
+                }
+            }
+        };
+        assert_eq!(super::insist(call).await.unwrap(), 2);
+        made.set(0);
+        let refuse = || {
+            made.set(made.get() + 1);
+            async { Err::<(), _>(super::refused("no")) }
+        };
+        assert!(super::insist(refuse).await.is_err());
+        assert_eq!(made.get(), 1);
+    }
     #[test]
     fn only_past_meeting_points_are_forgotten() {
         let state = std::env::temp_dir().join(format!("frith-forget-{}", std::process::id()));

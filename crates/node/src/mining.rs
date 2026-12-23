@@ -701,7 +701,8 @@ impl Worker {
         loop {
             let server = servers[at % servers.len()].clone();
             let welcomed = self.stats.welcomed.load(Relaxed);
-            let end = match transport.dial(&server.host, server.port).await {
+            let call = transport.reach(&server.host, server.port);
+            let end = match patiently("did not answer", call).await {
                 Ok(s) => {
                     let run = self.run(s);
                     tokio::pin!(run);
@@ -868,6 +869,11 @@ impl Worker {
                         }
                         if terms.scheme == Scheme::PpsPlus {
                             self.check_balance(&job)?;
+                        }
+                        // Shares for a block already found would only hold up new ones.
+                        if recent.back().is_some_and(|j| j.header.prev != job.header.prev) {
+                            ready.clear();
+                            while shares.try_recv().is_ok() {}
                         }
                         recent.push_back((*job).clone());
                         if recent.len() > 32 {
