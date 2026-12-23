@@ -1,73 +1,95 @@
 # Frith
 
-Private digital cash. Payments hide who paid, who was paid and how much. All traffic goes
-through Tor, and the cryptography is post-quantum.
+**Private digital cash.** When you pay someone, only the two of you know about it.
+
+![The Frith wallet, with sample figures](docs/wallet.png)
+
+Frith is an Old English word for peace and safety. You need no bank, no account and nobody's
+permission to use it.
+
+**[Read the white paper](docs/frith.pdf)**
 
 Frith is in testing. Test coins have no value, and the code has not been independently
-audited. Known risks are in [SECURITY.md](docs/SECURITY.md).
+audited.
 
-## Features
+## What it gives you
 
-- **Private payments.** The chain doesn't show the sender, the receiver or the amount.
-- **Post-quantum.** Payments, wallets and connections use cryptography chosen to hold up against
-  quantum computers.
-- **Tor only.** Every program connects through Tor, so others don't see your internet address.
-- **Nothing to set up.** Programs find each other without a central server, open ports or
-  addresses to type, also behind shared home and mobile connections.
-- **Mine with what you have.** Processors and graphics cards each have their own kind of mining.
-- **36 words are your backup.** They restore the wallet on any computer.
-- **Checks before you pay.** The wallet shows the payment first, and warns about new addresses
-  and ones that look like an address you paid before.
-- **Works with exchanges.** A separate exchange wallet shows the sender to the exchange being
-  paid, and to nobody else.
+- **Every payment is private.** The chain never shows who paid, who was paid or how much. There
+  is no public kind of payment to choose by mistake.
+- **Made to stay private.** Payments, wallets and connections use cryptography chosen to
+  withstand quantum computers.
+- **No one in the middle.** There is no company, no master key and no secret setup. Anyone can
+  check that no coins were made out of nothing.
+- **Nothing to set up.** Programs find each other inside Tor. You type no server address and open
+  no port, also on shared home and mobile connections.
+- **Mine with the computer you have.** Processors and graphics cards each have their own kind of
+  mining, and the difficulty keeps one from crowding out the others.
+- **36 words are your backup.** They bring your coins back on any computer.
+- **A wallet that looks out for you.** It shows each payment before sending and warns about
+  addresses made to look like one you know.
+- **Works with exchanges.** A separate exchange wallet shows the sender to the exchange you pay,
+  and to nobody else.
 
-## How it works
+## How a payment works
 
-**Coins.** Your balance is made of notes, like sealed envelopes with money in them. The chain
-stores each note as a scrambled value that only its owner can open.
+![Alice sees that she pays Bob 9 coins, Bob sees that he received 9 coins, and everyone else sees scrambled values and a proof](docs/payment.svg)
 
-**Payments.** Paying uses up old notes and makes new ones: one for the receiver and one with
-your change. Your wallet adds a proof that you own the old notes, that they weren't spent
-before, and that no coins were created. Nodes check the proof without learning who paid whom or
-how much. The receiver's wallet finds the payment by trying its key on new notes.
+1. Your balance is made of notes, like sealed envelopes with money in them. Paying uses up old
+   notes and makes new ones: one for the receiver and one with your change.
+2. Your wallet proves that the old notes were yours and unspent, and that the sums are right.
+   The proof says nothing about the payment itself.
+3. The payment travels through Tor along one path of computers before it spreads, so nobody can
+   tell where it started.
+4. A miner adds it to a block. The receiver's wallet finds it by trying its key on every new
+   note. Each block after that makes the payment harder to undo.
 
-**Blocks.** Miners collect payments into blocks and compete to add the next one, as in Bitcoin.
-Rewriting old blocks means redoing their work, so a payment gets safer with every block after
-it. The chain with the most work wins.
-
-**Three kinds of mining.** RandomX and Argon2id run on processors, Autolykos v2 on graphics
-cards. Any of them can find the next block. Difficulty adjusts so blocks stay about 7 minutes
-apart, and it shifts between the three so one doesn't crowd out the others for long.
-
-**Network.** Nodes meet at places inside Tor that change every day and that anyone can work out
-from the network file. Each connection is encrypted again inside Tor with post-quantum keys.
-
-**Pools.** A pool pays its miners directly in the blocks it finds. The miner checks the fee and
-the payouts before working on a block.
-
-## Limits
-
-- Fees, the time of a payment and its number of outputs are public. So are mining rewards until
-  they are spent.
-- A block holds up to 60 transactions, each paying up to 15 people.
-- While few people mine, someone with more computing power than all of them could rewrite recent
-  blocks.
-- Tor makes tracing hard, not impossible, for someone who can watch both ends of a connection.
+| | Who paid | Who was paid | How much |
+|---|:---:|:---:|:---:|
+| You | yes | yes | yes |
+| The person you pay | only if you tell them | yes | yes |
+| Nodes and miners | no | no | no |
+| Anyone reading the chain | no | no | no |
 
 ## Programs
 
-- [frith-wallet](https://github.com/Frith-coin/frith-wallet): the wallet
-- [frith-node](crates/node/README.md): runs a full node
-- [frith-miner](https://github.com/Frith-coin/frith-miner): mines, for a pool or with your own node
-- [frith-sdk](https://github.com/Frith-coin/frith-sdk): tools for developers
+For Windows and Linux.
+
+| Program | What it is for |
+|---|---|
+| [frith-wallet](https://github.com/Frith-coin/frith-wallet) | Hold, send and receive coins. Start here |
+| [frith-miner](https://github.com/Frith-coin/frith-miner) | Earn coins with your processor and graphics card |
+| [frith-node](crates/node/README.md) | Keep the full chain and help run the network |
+| [frith-sdk](https://github.com/Frith-coin/frith-sdk) | Build a shop, a service or an exchange on Frith |
 
 ## The coin
 
-- 22 million at most. 20 million are mined until January 2100. The founder gets 1 million and
-  two co-founders 500,000 each, unlocked monthly over 4 years.
-- One block every 7 minutes, 9.4 coins each at first.
-- Mined with processors (RandomX, Argon2id) and graphics cards (Autolykos v2).
-- Fees start at 0.001 coin and go to miners.
+| Most there will ever be | 22 million |
+|---|---|
+| Mined | 20 million, until January 2100 |
+| Founder and two co-founders | 1 million and 500,000 each, unlocked monthly over 4 years |
+| New block | Every 7 minutes, 9.4 coins at first |
+| Mining | RandomX and Argon2id on processors, Autolykos v2 on graphics cards |
+| Smallest fee | 0.001 coin, paid to miners |
+
+## Good to know
+
+- The time of a payment, its fee and its number of outputs are public. So are mining rewards
+  until they are spent.
+- A block holds up to 60 transactions, and each can pay up to 15 people.
+- While few people mine, someone with more computing power than all of them could rewrite recent
+  blocks. Wait longer before trusting a large payment.
+- Tor makes tracing hard, not impossible, for someone who can watch both ends of a connection.
+- Payments can't be undone, and lost words can't be replaced.
+
+More in [Security and known limits](docs/SECURITY.md).
+
+## Documents
+
+- [White paper](docs/frith.pdf)
+- [How Frith works, in detail](docs/PROTOCOL.md)
+- [For developers](docs/SDK.md)
+- [For pools](docs/POOL_PROTOCOL.md)
+- [For exchanges](docs/EXCHANGE_INTEGRATION.md)
 
 ## Build
 
@@ -81,15 +103,6 @@ Windows needs GCC on `PATH`. Linux needs a C compiler, pkg-config and `libssl-de
 `scripts/reproducible_build.sh` builds twice and prints checksums to compare with a release.
 
 Run the tests with `cargo test --workspace --release --locked`.
-
-## Documents
-
-- [White paper](docs/frith.pdf)
-- [How Frith works, in detail](docs/PROTOCOL.md)
-- [Security and known limits](docs/SECURITY.md)
-- [For developers](docs/SDK.md)
-- [For pools](docs/POOL_PROTOCOL.md)
-- [For exchanges](docs/EXCHANGE_INTEGRATION.md)
 
 ## License
 

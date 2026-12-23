@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 330" width="880" height="330" role="img" aria-label="Alice pays Bob 9 coins. The chain shows only scrambled values and a proof.">
+<style>
+text{font-family:"Fira Sans","Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif;fill:#e7ecdf;font-size:16px}
+.m{font-family:"Fira Mono",Consolas,"DejaVu Sans Mono",Menlo,monospace;font-size:14px}
+.q{fill:#a9b6a1;font-size:14px}.a{fill:#b9c26a}.b{font-size:26px}
+</style>
+<rect width="880" height="330" fill="#1d2a21"/>
+<rect x="286" y="0" width="308" height="330" fill="#2b3f27"/>
+<text x="40" y="52" class="q">What Alice sees</text>
+<text x="40" y="112" class="b">Pay Bob</text><text x="40" y="150" class="b a">9 coins</text>
+<text x="40" y="196" class="q">Fee 0.001</text><text x="40" y="220" class="q">Change 2.999</text>
+<text x="314" y="52" class="q">What everyone else sees</text>
+<text x="314" y="98" class="q">Used up</text><text x="314" y="120" class="m">7c1e 90b4 e27a 5d03 …</text><text x="314" y="142" class="m">b85f 2a6d 013c f9e8 …</text>
+<text x="314" y="178" class="q">Made</text><text x="314" y="200" class="m">40d2 c6a1 8e5b 77f0 …</text><text x="314" y="222" class="m">e913 5bd8 64ac 1f29 …</text>
+<text x="314" y="258" class="q">Fee 0.001</text><text x="314" y="288" class="a">Proof that it all adds up</text>
+<text x="634" y="52" class="q">What Bob sees</text>
+<text x="634" y="112" class="b">Received</text><text x="634" y="150" class="b a">9 coins</text>
+<text x="634" y="196" class="q">1 of 10 blocks</text>
+<path d="M214 104H262M254 97l8 7-8 7M540 104H610M602 97l8 7-8 7" fill="none" stroke="#b9c26a" stroke-width="2"/>
+</svg>
