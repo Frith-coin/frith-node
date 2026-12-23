@@ -6,7 +6,7 @@ use aes_gcm::{
     Aes256Gcm, KeyInit,
     aead::{Aead as _, Payload},
 };
-use sha3_kdf::Sha3_384;
+use sha3::Sha3_384;
 
 pub const KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;

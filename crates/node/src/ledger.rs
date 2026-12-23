@@ -22,7 +22,9 @@ pub const MIN_DEPTH: u64 = 10;
 pub const NORMAL_WINDOW: u64 = 2_880;
 /// Recent blocks whose work is compared with the usual level.
 const RECENT: u64 = 10;
-/// A competing branch this long is treated as a possible attack.
+/// A competing branch this long is treated as a possible attack, if it has at least half the
+/// work of the blocks it would replace. Without that, a few headers forked where mining was
+/// easy, which cost almost nothing, would keep every payment from being final.
 pub const RIVAL_BLOCKS: u64 = 3;
 /// How long after a competing branch was last seen payments above its fork stay unfinal.
 pub const RIVAL_HOLD: u64 = 6 * 3600;
@@ -52,6 +54,8 @@ pub struct Rival {
     pub fork: u64,
     pub length: u64,
     pub seen: u64,
+    /// Work above the fork.
+    work: f64,
 }
 /// Mining compared with its usual level, which sets how fast payments become final.
 pub struct Pace {
@@ -154,7 +158,8 @@ pub enum Progress {
 #[derive(Clone, Debug)]
 pub struct Sending {
     pub id: Hash,
-    /// None for a payment planned before a restart and signed elsewhere.
+    /// What it pays others: zero if it only joins this wallet's coins. None for a payment
+    /// planned before a restart and signed elsewhere.
     pub amount: Option<u64>,
     pub publishes: bool,
     pub fee: u64,
@@ -168,10 +173,23 @@ struct Reserved {
 }
 struct Pooled {
     tx: Tx,
+    /// [`Tx::content`]. A payer can sign one payment twice, so the identity is not enough to
+    /// know that this copy is the one in a block.
+    content: Hash,
     /// Hidden while it is still travelling the private relay path.
     public: bool,
     /// Last height at which it is kept.
     until: u64,
+}
+impl Pooled {
+    fn new(tx: Tx, public: bool, until: u64) -> Self {
+        Self {
+            content: tx.content(),
+            tx,
+            public,
+            until,
+        }
+    }
 }
 pub struct Ledger {
     pub chain: Chain,
@@ -287,12 +305,12 @@ impl Ledger {
                 self.keep(id, p);
             }
             for tx in returned {
-                let p = Pooled {
-                    tx: tx.clone(),
-                    public: true,
-                    until: self.chain.height() + WAIT,
-                };
+                let p = Pooled::new(tx.clone(), true, self.chain.height() + WAIT);
                 self.keep(tx.id(self.chain.chain_id()), p);
+            }
+            while self.pool.len() > MAX_POOL {
+                let low = self.cheapest().expect("a full pool").0;
+                self.pool.remove(&low);
             }
             self.look_after();
             match *reorganized {
@@ -354,10 +372,14 @@ impl Ledger {
             return Ok(vec![]);
         }
         // Each step up pays a minimum fee more, so pushing others out is not free.
-        let low = self.pool.iter().min_by_key(|(id, p)| (p.tx.fee, **id));
-        let (id, low) = low.expect("a full pool");
-        let enough = low.tx.fee.saturating_add(self.chain.params().min_fee);
-        (tx.fee >= enough).then(|| vec![*id]).ok_or(Rejected::Full)
+        let (id, low) = self.cheapest().expect("a full pool");
+        let enough = low.saturating_add(self.chain.params().min_fee);
+        (tx.fee >= enough).then(|| vec![id]).ok_or(Rejected::Full)
+    }
+    /// The waiting transaction that offers least, with its fee.
+    fn cheapest(&self) -> Option<(Hash, u64)> {
+        let fees = self.pool.iter().map(|(id, p)| (p.tx.fee, *id));
+        fees.min().map(|(fee, id)| (id, fee))
     }
     /// Whether `tx` would be taken in if its proof and signature are right; false for one
     /// that waits here already. Cheap, so it comes before the proof is checked.
@@ -400,7 +422,7 @@ impl Ledger {
             self.pool.remove(&v);
         }
         let until = self.chain.height() + WAIT;
-        self.pool.insert(id, Pooled { tx, public, until });
+        self.pool.insert(id, Pooled::new(tx, public, until));
         if public {
             let _ = self.events.send(Event::Public(id));
         }
@@ -429,6 +451,13 @@ impl Ledger {
     }
     pub fn public_tx(&self, id: &Hash) -> Option<Tx> {
         self.pool.get(id).filter(|p| p.public).map(|p| p.tx.clone())
+    }
+    /// The waiting public transactions with these [`Tx::content`] hashes, in their order.
+    pub fn public_with(&self, contents: &[Hash]) -> Vec<Option<Tx>> {
+        let public = self.pool.values().filter(|p| p.public);
+        let held: HashMap<Hash, &Tx> = public.map(|p| (p.content, &p.tx)).collect();
+        let find = |c| held.get(c).map(|t| (*t).clone());
+        contents.iter().map(find).collect()
     }
     pub fn public_ids(&self) -> Vec<Hash> {
         let public = self.pool.iter().filter(|(_, p)| p.public);
@@ -576,18 +605,24 @@ impl Ledger {
         if let Some((fork, length)) = self.branch(id)
             && length >= RIVAL_BLOCKS
             && fork < self.chain.height()
+            && let Some((work, ours)) = self.work_above(fork, &id)
+            && work * 2.0 >= ours
+            && self.rival().is_none_or(|r| fork <= r.fork)
         {
-            let deeper = self
-                .rival
-                .is_none_or(|r| fork <= r.fork || now() > r.seen + RIVAL_HOLD);
-            if deeper {
-                self.rival = Some(Rival {
-                    fork,
-                    length,
-                    seen: now(),
-                });
-            }
+            self.rival = Some(Rival {
+                fork,
+                length,
+                seen: now(),
+                work,
+            });
         }
+    }
+    /// Work above height `fork` of the branch ending at `id`, and of the best chain.
+    fn work_above(&self, fork: u64, id: &Hash) -> Option<(f64, f64)> {
+        let c = &self.chain;
+        let base = c.work_at(&c.at(fork)?)?;
+        let above = |total: &num_bigint::BigUint| as_f64(&(total - base));
+        Some((above(c.header_work(id)?), above(c.tip_work())))
     }
     /// The fork height and length of the branch ending at `id`, if it left the best chain.
     fn branch(&self, mut id: Hash) -> Option<(u64, u64)> {
@@ -600,9 +635,14 @@ impl Ledger {
             id = h.prev;
         }
     }
-    /// A competing branch seen within [`RIVAL_HOLD`].
+    /// A competing branch seen within [`RIVAL_HOLD`]. One seen while this node was catching up
+    /// may have been strong only against the easy blocks it had then, so it is also compared
+    /// with a block of today.
     pub fn rival(&self) -> Option<Rival> {
-        self.rival.filter(|r| now() <= r.seen + RIVAL_HOLD)
+        let today = self.block_work(self.chain.height()).unwrap_or(0.0);
+        let enough = RIVAL_BLOCKS as f64 * today / 2.0;
+        self.rival
+            .filter(|r| now() <= r.seen + RIVAL_HOLD && r.work >= enough)
     }
     fn block_work(&self, height: u64) -> Option<f64> {
         let c = &self.chain;
@@ -783,11 +823,17 @@ impl Ledger {
     }
     /// The payments this wallet sent that no block has taken, oldest first.
     pub fn sending(&self) -> Vec<Sending> {
+        let own = self.secrets().and_then(|s| s.address().ok());
+        let own = own.map(|a| a.to_string());
+        let paid = |to: &Vec<(String, u64)>| {
+            let others = to.iter().filter(|(a, _)| own.as_ref() != Some(a));
+            others.map(|(_, v)| *v).sum()
+        };
         let open = self.outgoing.iter().filter(|(_, o)| o.taken.is_none());
         let mut all: Vec<_> = open
             .map(|(id, o)| Sending {
                 id: *id,
-                amount: o.to.as_ref().map(|t| t.iter().map(|(_, v)| *v).sum()),
+                amount: o.to.as_ref().map(paid),
                 publishes: !o.tx.publish.is_empty(),
                 fee: o.tx.fee,
                 time: o.time,
@@ -998,6 +1044,13 @@ impl Ledger {
     pub fn create_many(&self, to: &[(Address, u64)], fee: u64) -> Result<Tx, wallet::Error> {
         self.with_wallet(|w, v| w.pay_many(v, to, fee))
     }
+    /// [`Wallet::apart`] for a payment of `amount`.
+    pub fn apart(&self, amount: u64, fee: u64) -> Result<Vec<Vec<Hash>>, wallet::Error> {
+        self.with_wallet(|w, v| w.apart(v, amount, fee))
+    }
+    pub fn join(&self, notes: &[Hash], fee: u64) -> Result<(Tx, (Address, u64)), wallet::Error> {
+        self.with_wallet(|w, v| w.join(v, notes, fee))
+    }
     pub fn create(&self, to: &Address, amount: u64, fee: u64) -> Result<Tx, wallet::Error> {
         self.with_wallet(|w, v| w.pay(v, to, amount, fee))
     }
@@ -1014,16 +1067,8 @@ impl Ledger {
             let mut t = tx.clone();
             let fresh = || frith_core::digest_bytes(&frith_shield::hash::random_digest());
             (t.fee, t.nullifiers) = (fee(i), [fresh(), fresh()]);
-            let (id, until) = (t.id(self.chain.chain_id()), u64::MAX);
-            let public = true;
-            self.pool.insert(
-                id,
-                Pooled {
-                    tx: t,
-                    public,
-                    until,
-                },
-            );
+            let id = t.id(self.chain.chain_id());
+            self.pool.insert(id, Pooled::new(t, true, u64::MAX));
         }
     }
 }
@@ -1333,14 +1378,7 @@ mod tests {
             l.pool.remove(&v);
         }
         let id = t.id(l.chain.chain_id());
-        l.pool.insert(
-            id,
-            Pooled {
-                tx: t,
-                public: true,
-                until: u64::MAX,
-            },
-        );
+        l.pool.insert(id, Pooled::new(t, true, u64::MAX));
         Some(id)
     }
     /// Spam: someone refills the pool with payments at a chosen fee before every block,

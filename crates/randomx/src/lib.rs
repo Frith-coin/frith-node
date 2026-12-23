@@ -15,10 +15,7 @@ mod pages;
 mod superscalar;
 mod vm;
 
-use blake2::{
-    Blake2bVar,
-    digest::{Update, VariableOutput},
-};
+use blake2::{Blake2b256, Blake2b512, Digest};
 use std::sync::Arc;
 pub use vm::Vm;
 
@@ -54,12 +51,11 @@ const DATASET_EXTRA: u64 = 33_554_368;
 pub const DATASET_ITEMS: u64 = (DATASET_BASE + DATASET_EXTRA) / 64;
 const CACHE_LINES: u64 = ARGON_MEMORY as u64 * 1024 / 64;
 
-fn blake2b<const N: usize>(input: &[u8]) -> [u8; N] {
-    let mut h = Blake2bVar::new(N).expect("valid output length");
-    h.update(input);
-    let mut out = [0; N];
-    h.finalize_variable(&mut out).expect("matching length");
-    out
+fn hash256(input: &[u8]) -> [u8; 32] {
+    Blake2b256::digest(input).into()
+}
+fn hash512(input: &[u8]) -> [u8; 64] {
+    Blake2b512::digest(input).into()
 }
 
 /// `2^x / divisor` scaled into 64 bits, as RandomX defines it.

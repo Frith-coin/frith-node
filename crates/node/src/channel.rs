@@ -142,6 +142,10 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
 impl<R: AsyncRead + Unpin> Receiver<R> {
     /// Not cancellation-safe: keep one task reading.
     pub async fn receive(&mut self) -> Result<Vec<u8>> {
+        self.receive_up_to(|| MAX_MESSAGE).await
+    }
+    /// [`Self::receive`], refusing a message longer than `most` says when it begins.
+    pub async fn receive_up_to(&mut self, most: impl Fn() -> usize) -> Result<Vec<u8>> {
         let mut head = [0; HEAD + TAG];
         self.io.read_exact(&mut head).await?;
         let head = self.cipher.open(&head)?;
@@ -150,7 +154,7 @@ impl<R: AsyncRead + Unpin> Receiver<R> {
             w.map(|w| u32::from_le_bytes(w) as usize)
         };
         let (message, len) = word(0).zip(word(4)).ok_or_else(|| bad("length"))?;
-        if len > MAX_MESSAGE || message > len {
+        if len > most().min(MAX_MESSAGE) || message > len {
             return Err(bad("message too large"));
         }
         // Grow with the data received instead of trusting the announced length.

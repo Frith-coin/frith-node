@@ -38,6 +38,8 @@ const BLOCK_FRAME: usize = 20_000;
 /// A deeper branch is stored only once its headers show more work than the active chain:
 /// a branch forked far back gets the easiest targets, so its blocks cost almost nothing.
 const NEAR: u8 = 6;
+/// Transactions of a replaced branch handed back to wait again: as many as a node keeps.
+const RETURNED: usize = 300;
 /// Headers kept for branches whose blocks have not arrived.
 /// shortcut: cleared when full, so a flood of cheap headers restarts an honest header
 /// download; keep the branches with the most work if that is ever seen.
@@ -175,6 +177,14 @@ fn discard_unfinished(path: &Path) -> std::io::Result<()> {
     match unfinished(&start) {
         true => std::fs::remove_file(path),
         false => Ok(()),
+    }
+}
+/// Drops the proofs and signatures: about 98% of a transaction, and nothing the state or a
+/// wallet reads.
+fn strip(block: &mut Block) {
+    for tx in &mut block.txs {
+        tx.proof = vec![];
+        tx.signature = vec![];
     }
 }
 fn unfinished(start: &[u8]) -> bool {
@@ -430,10 +440,7 @@ impl Chain {
                     continue;
                 }
                 let contents = block.txs.iter().map(Tx::content).collect();
-                for tx in &mut block.txs {
-                    tx.proof = vec![];
-                    tx.signature = vec![];
-                }
+                strip(&mut block);
                 slim.push((id, encode(&Pruned { block, contents })));
             }
             if !slim.is_empty() {
@@ -805,40 +812,51 @@ impl Chain {
         attach.reverse();
         let fork = self.index[&at].header.height as usize;
         let detach: Vec<Hash> = self.active[fork + 1..].to_vec();
-        // Read everything first so a storage failure cannot interrupt the switch.
-        // A pruned block was checked when it first arrived.
-        let load = |ids: &[Hash]| -> Result<Vec<(Block, bool)>, Error> {
-            let one = |id: &Hash| self.block(id)?.ok_or(Error::Orphan(*id));
-            ids.iter()
-                .map(|id| Ok((one(id)?, self.pruned.contains(id))))
-                .collect()
-        };
-        let (old, new) = (load(&detach)?, load(&attach)?);
+        let load = |c: &Self, id: &Hash| c.block(id)?.ok_or(Error::Orphan(*id));
+        // Both branches of a long split may be full, so one whole block at a time is in
+        // memory. The old branch is held without its proofs, which were checked, so going
+        // back never needs the disk.
+        let mut old = vec![];
+        for id in &detach {
+            let mut block = load(self, id)?;
+            strip(&mut block);
+            old.push(block);
+        }
         self.unwind(fork);
-        for (i, (block, checked)) in new.iter().enumerate() {
-            if let Err(e) = self.extend(block, *checked) {
-                for id in &attach[i..] {
-                    self.index.get_mut(id).expect("indexed").invalid = true;
+        let mut kept = HashSet::new();
+        for (i, id) in attach.iter().enumerate() {
+            // A pruned block was checked when it first arrived.
+            let checked = self.pruned.contains(id);
+            let added = load(self, id).and_then(|block| {
+                kept.extend(block.txs.iter().map(|t| t.id(&self.id)));
+                self.extend(&block, checked).map_err(Error::State)
+            });
+            if let Err(e) = added {
+                if matches!(e, Error::State(_)) {
+                    for id in &attach[i..] {
+                        self.index.get_mut(id).expect("indexed").invalid = true;
+                    }
                 }
                 self.unwind(fork);
-                for (b, checked) in &old {
-                    self.extend(b, *checked)
+                for block in &old {
+                    self.extend(block, true)
                         .expect("previously connected chain");
                 }
-                return Err(Error::State(e));
+                return Err(e);
             }
         }
         self.cut = self.cut.min(fork as u64);
-        let id = |t: &Tx| t.id(&self.id);
-        let txs = new.iter().flat_map(|(b, _)| &b.txs);
-        let kept: HashSet<Hash> = txs.map(id).collect();
         // Without its proof a transaction cannot be mined again.
-        Ok(old
-            .into_iter()
-            .filter(|(_, pruned)| !pruned)
-            .flat_map(|(b, _)| b.txs)
-            .filter(|t| !kept.contains(&id(t)))
-            .collect())
+        let lost = |t: &Tx| !kept.contains(&t.id(&self.id));
+        let mut returned = vec![];
+        for (id, block) in detach.iter().zip(&old) {
+            if returned.len() < RETURNED && block.txs.iter().any(lost) {
+                let whole = self.whole_block(id).ok().flatten();
+                let txs = whole.into_iter().flat_map(|b| b.txs);
+                returned.extend(txs.filter(lost).take(RETURNED - returned.len()));
+            }
+        }
+        Ok(returned)
     }
     fn extend(&mut self, block: &Block, checked: bool) -> Result<(), Invalid> {
         let verified = &self.verified;

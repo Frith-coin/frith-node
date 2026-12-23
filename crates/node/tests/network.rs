@@ -3,7 +3,7 @@ use frith_core::{
     chain::Chain,
     decode, encode,
     params::{COIN, Params, Pow},
-    wallet::Secrets,
+    wallet::{Secrets, View, Wallet},
 };
 use frith_node::{
     channel::{self, Identity},
@@ -388,6 +388,28 @@ async fn hostile_peers_are_disconnected() {
             .await
             .expect("attacker must be disconnected");
     }
+    // A stranger that announces a message as long as a block, and then stalls, is not waited
+    // for: such a message is taken only from a peer asked for blocks.
+    let stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = stall.local_addr().unwrap().port();
+    let target = (at.host.clone(), at.port);
+    tokio::spawn(async move {
+        let (inner, _) = stall.accept().await.unwrap();
+        let outer = tokio::net::TcpStream::connect(target).await.unwrap();
+        let ((ir, mut iw), (mut or, mut ow)) = (inner.into_split(), outer.into_split());
+        tokio::spawn(async move { tokio::io::copy(&mut or, &mut iw).await });
+        let _ = tokio::io::copy(&mut ir.take(1 << 20), &mut ow).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    let s = Transport::Loopback.dial("127.0.0.1", port).await.unwrap();
+    let (mut rx, mut tx) = channel::connect(s, &p.chain_id(), &at.id, None)
+        .await
+        .unwrap();
+    tokio::spawn(async move { tx.send(&vec![5; 3 << 20]).await });
+    let closed = async { while rx.receive().await.is_ok() {} };
+    tokio::time::timeout(Duration::from_secs(20), closed)
+        .await
+        .expect("a long unasked message must end the link");
     // Garbage before the handshake cannot occupy a slot forever either.
     let mut s = Transport::Loopback.dial(&at.host, at.port).await.unwrap();
     s.write_all(&[9; 4000]).await.unwrap();
@@ -1246,6 +1268,71 @@ async fn a_new_block_crosses_a_link_without_the_transactions_peers_have() {
     drop((a, b));
 }
 
+/// A payer can sign one payment twice, which makes two valid transactions under one identity,
+/// and hand each to a different part of the network. A node holding the one a miner did not
+/// use must still take the miner's block, and keep the peer that sent it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_signed_twice_does_not_split_the_network() {
+    let p = params();
+    let (la, lb) = (ledger(&p), ledger(&p));
+    let alice = Secrets::generate();
+    let owner = alice.address().unwrap().owner;
+    mine(&la, owner, 12).await;
+    let (blocks, first, second) = la
+        .call(move |l| {
+            let c = &l.chain;
+            let blocks: Vec<_> = (1..=c.height())
+                .map(|h| c.block(&c.at(h).unwrap()).unwrap().unwrap())
+                .collect();
+            let mut w = Wallet::new(alice, c.params()).unwrap();
+            for b in &blocks {
+                let added = c.leaves_added(b.header.height);
+                w.scan(c.params(), b, &c.state.tree, added);
+            }
+            let v = View {
+                params: c.params(),
+                tree: &c.state.tree,
+                spent: &|_| false,
+            };
+            let to = Secrets::generate().address().unwrap();
+            let (mut tx, key) = w.pay_unsigned(&v, &to, COIN, 10).unwrap();
+            tx.sign(c.chain_id(), &key).unwrap();
+            let first = tx.clone();
+            tx.sign(c.chain_id(), &key).unwrap();
+            assert_eq!(first.id(c.chain_id()), tx.id(c.chain_id()));
+            assert_ne!(first, tx);
+            (blocks, first, tx)
+        })
+        .await
+        .unwrap();
+    lb.call(move |l| {
+        for b in &blocks {
+            l.submit_block(b).unwrap();
+        }
+        l.submit_tx(second, true).unwrap();
+    })
+    .await
+    .unwrap();
+    la.call(move |l| l.submit_tx(first, true).unwrap())
+        .await
+        .unwrap();
+    let a = node(&la, vec![], None).await;
+    let peer = a.address().unwrap();
+    let b = node(&lb, vec![peer.clone()], None).await;
+    until("two routes", async || b.routes_to(&peer.id) == 2).await;
+    let from = height(&la).await + 1;
+    mine(&la, owner, 1).await;
+    agree(&[&la, &lb]).await;
+    let included = la.call(move |l| {
+        let c = &l.chain;
+        let count = |h| c.block(&c.at(h).unwrap()).unwrap().unwrap().txs.len();
+        (from..=c.height()).map(count).sum::<usize>()
+    });
+    assert_eq!(included.await.unwrap(), 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(b.routes_to(&peer.id), 2, "the honest peer was dropped");
+}
+
 /// Catching up over links as slow as Tor: blocks are requested in batches, so the time
 /// grows with the number of windows, not with one round trip per block.
 #[tokio::test(flavor = "multi_thread")]
@@ -1638,6 +1725,8 @@ async fn the_chain_advances_through_constant_churn() {
         nodes.iter().flatten().all(|n| n.peers() >= 2)
     })
     .await;
+    let work = async |l: &Handle| l.call(|l| l.chain.tip_work().clone()).await.unwrap();
+    let mut most = work(&ledgers[0]).await;
     for round in 0..NODES * 2 {
         // Three nodes at a time are away, the seeds included.
         let away = [0, 1, 2].map(|k| (round * 5 + k) % NODES);
@@ -1645,7 +1734,24 @@ async fn the_chain_advances_through_constant_churn() {
             nodes[i] = None;
             places[i].0.store(0, Relaxed);
         }
-        mine(&ledgers[(round * 5 + 3) % NODES], seed_owner(), 2).await;
+        // A node that is still behind mines blocks that lose. Every other round it first gets
+        // all that the nodes present have, and its blocks must then add to that.
+        let miner = &ledgers[(round * 5 + 3) % NODES];
+        if round % 2 == 1 {
+            let mut best = work(miner).await;
+            for i in (0..NODES).filter(|i| !away.contains(i)) {
+                best = best.max(work(&ledgers[i]).await);
+            }
+            until("a node that was away catches up", async || {
+                work(miner).await >= best
+            })
+            .await;
+            mine(miner, seed_owner(), 2).await;
+            assert!(work(miner).await > best);
+        } else {
+            mine(miner, seed_owner(), 2).await;
+        }
+        most = most.max(work(miner).await);
         for i in away {
             nodes[i] = Some(begin(i).await);
         }
@@ -1657,16 +1763,15 @@ async fn the_chain_advances_through_constant_churn() {
     until("the same work everywhere", async || {
         let mut works = HashSet::new();
         for l in &all {
-            works.insert(l.call(|l| l.chain.tip_work().clone()).await.unwrap());
+            works.insert(work(l).await);
         }
         works.len() == 1
     })
     .await;
     mine(&ledgers[0], seed_owner(), 1).await;
     agree(&all).await;
-    // Blocks found before the last ones arrived lose to them, more on a busy computer, but
-    // every round must add at least one.
-    assert!(height(&ledgers[0]).await >= 2 * NODES as u64);
+    let kept = work(&ledgers[0]).await;
+    assert!(kept > most, "the best chain any node had is never lost");
     // The last nodes back may still be linking their second peer.
     until("every node keeps two peers", async || {
         nodes.iter().flatten().all(|n| n.peers() >= 2)

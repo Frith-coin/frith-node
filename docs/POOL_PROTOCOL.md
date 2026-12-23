@@ -36,7 +36,7 @@ The message types and checks are in `crates/node/src/mining.rs`, the public pool
 |---|---|---|
 | Worker | `Join { owner, lane, seen }` | Pay my shares to this owner key; send jobs for this lane (0 RandomX, 1 Argon2id, 2 Autolykos). `seen` is the last PPS+ payment already proved to this worker, if any; later ones are proved again after the first job |
 | Pool | `Welcome { policy, prefix, servers }` | The signed fee policy, a nonce prefix (its top 24 bits start every nonce from this worker, which chooses the other 40 bits; its low 8 bits are zero), and every address that answers for this pool's identity (at most 16) |
-| Pool | `Job(Job)` | A block template: header, seed, share target, payouts, transaction ids, the share weights used, and the pool's current block target in every lane |
+| Pool | `Job(Job)` | A block template: header, seed, share target, payouts, the hash of each whole transaction (`Tx::content`, with proof and signature), the share weights used, and the pool's current block target in every lane |
 | Worker | `Shares([(job, nonce)])` | Every two seconds, the nonces found since the last one whose hashes meet their job's share target, also for a job that has been replaced since; empty if none, at most 64 |
 | Pool | `Accepted([{ job, block, credited }])` | At once after every `Shares`, before checking it: the shares counted since the last answer. `block` if one was a block that joined the best chain; under PPS+, `credited` is the owner's total earnings including that share |
 | Pool | `Found { job, nonce, seq }` | PPS+: the pool found a block, solved by `nonce` on `job`; `seq` numbers the payment it made |
@@ -54,7 +54,7 @@ On `Welcome` (`SignedPolicy::check`, `Worker::run`):
   force now (from `from`, allowing 10 minutes of clock skew, until `until`); `from` marks
   when this version began, and pools re-sign with a later `until` as it nears;
 - the version is not older than the highest version this worker has seen from the pool;
-- the fee is at most the worker's own maximum (`MAX_PPM`).
+- the fee is at most the worker's own maximum, `--max-fee`.
 
 The connection ends when the policy expires; the worker reconnects and receives the current
 one. A fee change is a new version and applies only to new connections. The policy's `next`
@@ -64,10 +64,9 @@ The worker keeps the terms its owner last accepted from each pool
 (`pool-terms-ID.bin`). On a new version:
 
 - a different payout scheme or fee recipient is refused, and mining stops until the owner
-  runs `work` again with `--accept-terms`;
-- any other change (fee, share window, share difficulty) within `MAX_PPM` is taken, and
-  `NOTICE pool terms changed: fee 3.0000% -> 3.5000%` is printed. `MAX_PPM` bounds what is
-  accepted without the owner.
+  runs `frith-miner` again with `--accept-terms`;
+- any other change (fee, share window, share difficulty) within that maximum is taken, and
+  `NOTICE pool terms changed: fee 3.0000% -> 3.5000%` is printed.
 
 On every `Job` (`check_job`):
 
@@ -121,6 +120,8 @@ lost.
   its `pps_paid` part as paid, number it, and send `Found` to every worker; credit back a
   block that is later orphaned, and count it again if its branch wins after all. Balances in jobs must reflect exactly the payments numbered
   up to `settled`.
+- Refuse long messages from miners. A `Shares` message is about 1 KB at most, so
+  `Receiver::receive_up_to` with a small limit keeps strangers from filling the pool's memory.
 - Solo: give every connection a job of its own. A block's payouts change only the body hash in
   its header, so one template per lane serves every miner.
 - Count each share's weight (`pow::weight` of the share target) over the last `window`

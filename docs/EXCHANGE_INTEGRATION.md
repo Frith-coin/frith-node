@@ -69,7 +69,7 @@ Each control key allows a different level, and `ctl` uses the strongest key in `
 | Key file | Allows |
 |---|---|
 | `control-read.seed` | status, received, validate, block, pools |
-| `control-wallet.seed` | the above, plus pay, pay-many, confirm |
+| `control-wallet.seed` | the above, plus pay, pay-many, faster, join, confirm |
 | `control.seed` | everything, including block import and export |
 
 A deposit monitor needs only `control-read.seed`, `control.txt` and `network.txt` in its
@@ -333,8 +333,8 @@ its value, it is at least 10 blocks deep, and no competing branch threatens it.
   `advised_depth` is the depth at which a deposit became final, or the estimate at
   today's mining rate.
 - **Slow mining.** `status` warns when recent blocks carry under half the usual work.
-- **Competing branches.** A branch of 3 or more blocks that forks off the best chain is
-  what a rewrite attempt looks like. The node reports it in `status`, and deposits above
+- **Competing branches.** A branch of 3 or more blocks that forks off the best chain, with at
+  least half the work of the blocks it would replace, is what a rewrite attempt looks like. The node reports it in `status`, and deposits above
   its fork show `"held_by_competing_branch": true` and are not final until it has been
   gone for 6 hours.
 
@@ -362,8 +362,10 @@ frith-sdk ctl DIR json confirm CODE
   point.
 - `confirm CODE` within 10 minutes sends it and returns
   `{"sent": ["TXID"], "waits_for_room": false}`.
-- A transaction spends at most two notes, so a payout larger than the two largest notes
-  fails with `Funds`. Consolidate first by paying the wallet's own address.
+- A transaction spends at most two notes from one receiving address. If a payout needs more, it
+  is refused with "join them first". `join AMOUNT` then pays the wallet's own notes together, up
+  to 20 payments at a time, and answers `{"sent": ["TXID"], "fee": FEE, "left": N}`. Run it again
+  after the next block until `sent` is empty, then make the payout.
 - Paying another exchange's `frithx1` address tells that exchange this wallet is the
   sender, and the preview says so.
 
@@ -428,8 +430,8 @@ frith-sdk ctl WATCH submit signed.frt           # online: sends it
 
 - Keep most funds in a separate wallet whose spend key never touches an online machine (see
   the offline signing above). A payment made with a stolen spend key is final.
-- Move deposits from the hot wallet to that wallet's address with ordinary payments, each of
-  which spends at most two notes.
+- Move deposits from the hot wallet to that wallet's address with ordinary payments. For a large
+  sum made of many deposits, use `join AMOUNT` first.
 - Keep copies of each wallet file and its password offline, in separate places.
 
 ## Things to show customers

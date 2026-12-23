@@ -17,7 +17,7 @@ impl Generator {
     }
     fn check(&mut self, needed: usize) {
         if self.index + needed > 64 {
-            self.data = crate::blake2b(&self.data);
+            self.data = crate::hash512(&self.data);
             self.index = 0;
         }
     }
@@ -572,7 +572,7 @@ mod tests {
         let mut g = super::Generator::new(b"test key 000");
         for e in expected {
             let p = super::Program::generate(&mut g);
-            let h: [u8; 32] = crate::blake2b(&p.raw);
+            let h = crate::hash256(&p.raw);
             let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(hex, e);
         }

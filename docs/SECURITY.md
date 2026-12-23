@@ -6,10 +6,14 @@ Frith has not been independently audited. Test coins have no value.
 
 - **Small network.** Someone with more mining power than everyone else can rewrite recent
   blocks. This is easiest while few people mine, and mining power can be rented. Wait for more
-  blocks before trusting a large payment.
+  blocks before trusting a large payment. The wallet waits longer when blocks slow down or a
+  competing chain appears.
 - **Tor is not post-quantum.** Someone who records traffic now and later has a quantum computer
   could learn which computers talked to which nodes and when, but not amounts, recipients or
   messages. Someone watching both ends of a Tor connection can link them.
+- **Hidden amounts.** The proofs are what stops anyone from making coins out of nothing. If the
+  proof system or its code had a flaw, new coins could appear without being noticed. Tests cover
+  each rule, but no outside expert has checked them.
 - **The proof's quantum security is an estimate.** It comes from published results, not from a
   proof written for these exact settings.
 - **Your computer.** Malware on it can show a false address or take your password. For large

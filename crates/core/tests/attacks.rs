@@ -148,6 +148,53 @@ fn a_heavier_branch_replaces_the_chain_from_any_depth() {
     assert_eq!(main.tip(), rival.tip());
 }
 
+/// A branch from far back whose overtaking block breaks the rules: the old chain returns
+/// exactly, and a good branch from as deep still wins afterwards.
+#[test]
+fn a_deep_branch_that_fails_leaves_the_chain_as_it_was() {
+    let p = params(Pow::Test);
+    let new = || Chain::memory(p.clone()).unwrap();
+    let (mut main, mut same, mut rival, mut cheat) = (new(), new(), new(), new());
+    for i in 0..40 {
+        let b = mine(&mut main, (i % LANES) as u8);
+        same.accept(&b, NOW).unwrap();
+    }
+    let blocks: Vec<Block> = (0..60)
+        .map(|i| mine(&mut rival, ((i + 1) % LANES) as u8))
+        .collect();
+    let headers: Vec<_> = blocks.iter().map(|b| b.header.clone()).collect();
+    // The block that makes a node change to the branch.
+    let old = same.tip();
+    assert_eq!(same.accept_headers(&headers, NOW), Ok(true));
+    let k = blocks
+        .iter()
+        .position(|b| {
+            same.accept(b, NOW).unwrap();
+            same.tip() != old
+        })
+        .unwrap();
+    assert!(k > 30, "a long branch");
+    for b in &blocks[..k] {
+        cheat.accept(b, NOW).unwrap();
+    }
+    let mut bad = template(&mut cheat, blocks[k].header.lane);
+    bad.payouts[0].1 += 1;
+    bad.header.body = bad.body_hash();
+    solve(&cheat, &mut bad);
+    let before = (main.tip(), main.state.fingerprint());
+    let with_bad = [&headers[..k], std::slice::from_ref(&bad.header)].concat();
+    assert_eq!(main.accept_headers(&with_bad, NOW), Ok(true));
+    for b in &blocks[..k] {
+        assert_eq!(main.accept(b, NOW), Ok(Accepted::Side));
+    }
+    assert!(matches!(main.accept(&bad, NOW), Err(Error::State(_))));
+    assert_eq!((main.tip(), main.state.fingerprint()), before);
+    for b in &blocks[k..] {
+        main.accept(b, NOW).unwrap();
+    }
+    assert_eq!(main.tip(), rival.tip());
+}
+
 /// Headers kept for a branch stay linked when one of its blocks is refused as too deep.
 #[test]
 fn a_refused_deep_block_keeps_its_branch_linked() {

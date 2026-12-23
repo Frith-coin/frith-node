@@ -41,12 +41,14 @@ audited.
 3. The payment travels through Tor along one path of computers before it spreads, so nobody can
    tell where it started.
 4. A miner adds it to a block. The receiver's wallet finds it by trying its key on every new
-   note. Each block after that makes the payment harder to undo.
+   note. Each block after that makes the payment harder to undo. The wallet calls it final after
+   10 blocks, or more for a large amount.
 
 | | Who paid | Who was paid | How much |
 |---|:---:|:---:|:---:|
 | You | yes | yes | yes |
 | The person you pay | only if you tell them | yes | yes |
+| The exchange you pay | your exchange wallet | yes | yes |
 | Nodes and miners | no | no | no |
 | Anyone reading the chain | no | no | no |
 
@@ -71,6 +73,9 @@ For Windows and Linux. Each one has its downloads on the Releases page of its ow
 | Mining | RandomX and Argon2id on processors, Autolykos v2 on graphics cards |
 | Smallest fee | 0.001 coin, paid to miners |
 
+The founders' coins are written into the rules of the chain. Every node knows when each part is
+released, and nobody can release one early.
+
 ## Good to know
 
 - The time of a payment, its fee and its number of outputs are public. So are mining rewards
@@ -79,7 +84,10 @@ For Windows and Linux. Each one has its downloads on the Releases page of its ow
 - While few people mine, someone with more computing power than all of them could rewrite recent
   blocks. Wait longer before trusting a large payment.
 - Tor makes tracing hard, not impossible, for someone who can watch both ends of a connection.
+- One payment can spend two received amounts. A wallet with many small ones joins them first.
 - Payments can't be undone, and lost words can't be replaced.
+- Nobody can change the rules for you. New rules need a new version, and you decide whether to
+  install it.
 
 More in [Security and known limits](docs/SECURITY.md).
 

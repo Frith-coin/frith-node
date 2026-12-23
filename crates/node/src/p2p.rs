@@ -12,7 +12,7 @@ use frith_core::{
     decode, encode,
     params::MAX_TXS,
     state::Invalid,
-    tx::{Block, Header, Tx},
+    tx::{Block, Header, Tx, body_hash},
 };
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,9 @@ const STALE_CLAIM: Duration = Duration::from_secs(120);
 /// The longest one message may take. A full block passes in this time at about 67 KB/s, so
 /// slow Tor routes and bridges can still keep up.
 const SLOWEST: Duration = Duration::from_secs(450);
+/// The longest message taken from a peer that was not asked for blocks. Anyone can open a
+/// link, so without this each could make the node hold 30 MB.
+const MAX_UNASKED: usize = 2 << 20;
 /// Every this many ticks, an idle link lists the blocks its peer has beyond ours.
 const RELIST: u64 = 4;
 /// How long a dialed peer that misbehaved is left alone.
@@ -144,8 +147,10 @@ fn wire_size(message: &[u8]) -> usize {
         false => 0,
     }
 }
-/// A new block as its header, payouts and transaction ids. Peers already hold most of
-/// the transactions, so a full block of about 11 MB crosses a link in about 2 KB.
+/// A new block as its header, payouts and the [`Tx::content`] of its transactions. Peers
+/// already hold most of them, so a full block of 30 MB crosses a link in under 20 KB.
+/// Identities would not do: they leave out the signature, so a payer could give two parts
+/// of the network different copies of one payment.
 #[derive(Serialize, Deserialize)]
 struct Compact {
     header: Header,
@@ -1499,6 +1504,8 @@ struct Session {
     /// A `Compact` waiting for the transactions the pool lacked.
     partial: Option<(Compact, Vec<Option<Tx>>)>,
     peer: Option<Hash>,
+    /// Whether blocks or their transactions are on their way, so long messages are expected.
+    asked_blocks: Arc<AtomicBool>,
     /// When a requested block last arrived, or the first request went out.
     progress: Instant,
     more: bool,
@@ -1552,10 +1559,16 @@ async fn run(
     // Messages read ahead of the one being handled. Each may be 30 MB, and every link
     // holds its own, so only one.
     let (feed, mut inbox) = mpsc::channel(1);
+    let asked_blocks = Arc::new(AtomicBool::new(false));
+    let long = asked_blocks.clone();
     // Both halves end with the session, even if its task is aborted.
     let reader = AbortOnDrop(tokio::spawn(async move {
+        let most = || match long.load(Ordering::Relaxed) {
+            true => channel::MAX_MESSAGE,
+            false => MAX_UNASKED,
+        };
         loop {
-            let m = rx.receive().await;
+            let m = rx.receive_up_to(most).await;
             let end = m.is_err();
             if feed.send(m).await.is_err() || end {
                 break;
@@ -1579,6 +1592,7 @@ async fn run(
         listed_last: None,
         partial: None,
         peer: dialed,
+        asked_blocks: asked_blocks.clone(),
         progress: Instant::now(),
         more: false,
         offered: vec![],
@@ -1625,6 +1639,8 @@ async fn run(
                         session.spend_token()?;
                     }
                     Box::pin(session.handle(m)).await?;
+                    let waiting = !session.in_flight.is_empty() || session.partial.is_some();
+                    session.asked_blocks.store(waiting, Ordering::Relaxed);
                 }
                 e = events.recv() => {
                     use tokio::sync::broadcast::error::RecvError;
@@ -1981,6 +1997,7 @@ impl Session {
                 self.progress = Instant::now();
             }
             self.in_flight.extend(&batch);
+            self.asked_blocks.store(true, Ordering::Relaxed);
             for chunk in batch.chunks(BATCH) {
                 self.send(&Message::GetBatch(chunk.to_vec())).await?;
             }
@@ -2041,20 +2058,25 @@ impl Session {
         let bytes = match cached {
             Some((c, b)) if c == id => b,
             _ => {
+                // Every link asks at once, and the first one builds it for all.
+                let shared = self.shared.clone();
                 let built = self.shared.ledger.call(move |l| {
-                    let chain = *l.chain.chain_id();
-                    let block = l.chain.block(&id).ok().flatten()?;
-                    Some(encode(&Compact {
-                        txs: block.txs.iter().map(|t| t.id(&chain)).collect(),
+                    let ready = shared.compact.lock().expect("compact").clone();
+                    if let Some((_, b)) = ready.filter(|(c, _)| *c == id) {
+                        return Some(b);
+                    }
+                    let block = l.chain.whole_block(&id).ok().flatten()?;
+                    let b = Arc::new(encode(&Compact {
+                        txs: block.txs.iter().map(Tx::content).collect(),
                         header: block.header,
                         payouts: block.payouts,
-                    }))
+                    }));
+                    *shared.compact.lock().expect("compact") = Some((id, b.clone()));
+                    Some(b)
                 });
                 let Some(b) = built.await? else {
                     return self.send(&Message::Tip(id)).await;
                 };
-                let b = Arc::new(b);
-                *self.shared.compact.lock().expect("compact") = Some((id, b.clone()));
                 b
             }
         };
@@ -2172,6 +2194,9 @@ impl Session {
                 if c.txs.len() > MAX_TXS {
                     return Err(misbehaved("compact length"));
                 }
+                if body_hash(&c.payouts, &c.txs) != c.header.body {
+                    return Err(misbehaved("compact body"));
+                }
                 let (id, prev) = (c.header.id(), c.header.prev);
                 let known = ledger.call(move |l| {
                     (
@@ -2190,14 +2215,13 @@ impl Session {
                     (false, true) => {
                         // Only public transactions are used, so the request does not show
                         // which private-relay transactions this node held.
-                        let ids = c.txs.clone();
-                        let have = ledger
-                            .call(move |l| ids.iter().map(|t| l.public_tx(t)).collect::<Vec<_>>());
-                        let have = have.await?;
+                        let contents = c.txs.clone();
+                        let have = ledger.call(move |l| l.public_with(&contents)).await?;
                         let missing: Vec<u16> = (0..have.len() as u16)
                             .filter(|i| have[usize::from(*i)].is_none())
                             .collect();
                         self.partial = Some((c, have));
+                        self.asked_blocks.store(true, Ordering::Relaxed);
                         match missing.is_empty() {
                             true => self.rebuilt().await?,
                             false => self.send(&Message::GetBlockTxs(id, missing)).await?,
@@ -2280,11 +2304,14 @@ impl Session {
             }
             Message::Tx(bytes) => {
                 let tx: Tx = decode(&bytes).ok_or_else(|| misbehaved("transaction encoding"))?;
+                let id = tx.id(&self.shared.chain);
+                let known = ledger.call(move |l| l.is_public(&id)).await?;
                 let r = self.shared.submit(tx, true).await?;
                 if matches!(r, Err(Rejected::Invalid(_))) {
                     return Err(misbehaved("invalid transaction"));
                 }
-                if r.is_ok() {
+                // Sending a known one again is no use, so it protects no slot.
+                if r.is_ok() && !known {
                     self.shared
                         .mark(self.slot, |s| s.useful = Some(Instant::now()));
                 }

@@ -13,6 +13,15 @@
 | Minimum fee | 0.001 coin per transaction |
 | Mining rewards | Spendable after 100 blocks |
 
+**The founders' coins.** Each of the three gets a 48th of their share every 6,261 blocks, about
+a month, for 4 years. The amounts and heights are written in the code
+(`crates/core/src/params.rs`), and the three wallets in the network file, `network.txt`. Both
+are part of the chain's identity, so a node with other values is on another chain. Nobody can
+release a part early, and every node checks each one.
+
+**The network file.** `network.txt` holds the name of the network, the time of its first block
+and the founders' three owner codes. Every program on the network needs the same one.
+
 ## Payments
 
 Coins are held as notes. The chain stores only a commitment to each note, in a tree of
@@ -29,10 +38,46 @@ nothing can be changed after signing. A one-time ML-DSA-87 key, bound by the pro
 transaction. Each new note is encrypted to its owner with ML-KEM-1024 and AES-256-GCM.
 
 Everyone can see a transaction's time, fee and number of outputs, and who receives a mining
-reward until it is spent. A payment to an exchange address also lets that exchange, and nobody
-else, see which wallet paid it.
+reward until it is spent.
 
 A transaction is about 480 KB, nearly all of it the proof. Checking it takes 10 to 40 ms.
+
+**Many small amounts.** A transaction spends at most two notes, and both must have come to the
+same address. A wallet that received many small amounts, such as mining rewards, first joins
+them two at a time by paying itself, then makes the large payment. The wallet offers this when
+it is needed. Each step costs the network fee.
+
+**When a payment is final.** Undoing a payment means redoing the work of every block above it. A
+wallet adds up what miners earned for those blocks and calls the payment final when that is twice
+its amount, and never before 10 blocks. A payment of 5 coins needs 10 blocks, one of 94 coins
+about 20. Blocks found while little is being mined count for less.
+
+If a competing branch of 3 or more blocks appears, payments above the point where it splits off
+are not final until it has been gone for 6 hours. A branch counts only if it has at least half
+the work of the blocks it would replace. Otherwise a few cheap blocks could hold up everyone's
+payments.
+
+## Addresses
+
+| Kind | Starts with | Use |
+|---|---|---|
+| Full | `frith1` | About 2,240 characters. Works at once |
+| Short | `fr1` | 53 characters. Works after the wallet has published its address, once, for 0.01 coin |
+| Exchange | `frithx1`, or `frx1` when short | The payer's wallet shows itself to the owner of this address |
+
+A wallet can make up to 256 full addresses. Nobody can tell that two of them belong to the same
+wallet. An address can carry a number, so that a shop or an exchange knows which customer paid.
+Every address has a checksum, and a mistyped one is refused.
+
+## Exchange wallets
+
+Every transaction holds a seal that names the sending wallet, locked with a random value. The
+proof shows that the seal is true. An exchange wallet puts that value into the encrypted note
+for the exchange, which can then open the seal and see which wallet paid. Nobody else can, and in
+other payments the seal is never opened.
+
+Only an exchange wallet can pay an exchange address. The kind is chosen when the wallet is made
+and never changes. More in [EXCHANGE_INTEGRATION.md](EXCHANGE_INTEGRATION.md).
 
 ## Blocks and mining
 
@@ -44,18 +89,33 @@ The valid chain with the most work wins. Three kinds of mining extend the same c
 | 1 | Argon2id, 64 MiB | Processors and memory |
 | 2 | Autolykos v2, 2 GiB table | Graphics cards |
 
-Each uses Frith's own constants, so work for another coin is not valid here. One schedule
-(ASERT) keeps blocks about 7 minutes apart. A block from one lane makes that lane harder and
-the other two easier, within limits. If a lane loses its miners, the others carry on.
+Each uses Frith's own constants, so work for another coin is not valid here.
 
-A node leaves its branch only for one that leads by more than a quarter of a full block. That
-makes hiding blocks to cheat other miners less profitable.
+**Difficulty.** One schedule (ASERT) keeps blocks about 7 minutes apart. For every 4 hours the
+chain is behind the schedule, the next block is twice as easy to find, and for every 4 hours ahead,
+twice as hard. The schedule starts at the first block, so errors never add up.
+
+**Balance between lanes.** Each block makes its own lane 2/30 of a doubling harder and the other
+two 1/30 easier. The balance of a lane stays between 3 doublings up and 3 down. If a lane loses
+its miners, the others carry on. A block from a lane that has become easy counts for less work,
+so an easy lane is no way to overtake the chain.
+
+**Choosing the chain.** A node leaves its branch only for one that leads by more than a quarter of
+a full block. That makes hiding blocks to cheat other miners less profitable. It checks the headers
+of a long branch before it takes the blocks, and moves to it one block at a time. Payments that
+were only in the old branch wait for a block again.
+
+**Pools.** A block pays up to 256 miners directly. A miner checks these payments before it works on
+a block. See [POOL_PROTOCOL.md](POOL_PROTOCOL.md).
 
 ## Network
 
 Nodes are Tor onion services and connect only to each other's onion addresses. Inside Tor,
 every connection is encrypted again: ML-KEM-1024 for the key, ML-DSA-87 to prove identity and
 AES-256-GCM for the messages. Where Tor is blocked, programs use Tor bridges.
+
+A node keeps 8 connections it chose itself and takes up to 64 from others. Half of its own go to
+nodes it has known longest, which makes it hard to surround with false ones.
 
 **Finding nodes.** Every day has 16 public meeting points, onion addresses worked out from the
 network file alone. Nodes take turns hosting them and tell visitors which nodes they know. No
@@ -66,18 +126,34 @@ everyone, so the first node seen announcing it is not the payer. Nodes also send
 same size.
 
 **Passing on blocks.** Peers already hold most payments, so a new block is sent as a short
-list and rebuilt on arrival.
+list and rebuilt on arrival. The list names each payment by a hash of all of it, with its proof
+and signature. A payment's own number leaves those two out, and one payment can have more than one
+valid signature, so the number alone would not say which copy is in the block.
 
-**Floods.** A busy node asks new connections for a small amount of work first.
+**Floods.** A busy node asks new connections for a small amount of work first. It takes a message
+of more than 2 MB only from a node it asked for blocks. A peer that sends something invalid is
+cut off, and one the node chose itself is left alone for a day.
 
-**Light nodes.** `frith-node --light` checks everything except the proofs inside blocks, and
-drops old block contents.
+**First start.** A new node asks its peers for their chains, follows the one with the most work and
+checks every block of it. It fetches from several peers at once.
+
+**Light nodes.** `frith-node --light` checks everything except the proofs inside blocks, which it
+trusts to the work built on them. It keeps the last 288 blocks whole and drops the bulk of older
+ones. `--client` does the same and serves no other nodes.
+
+**Changing the rules.** There is no switch in the code and no key that can change a rule. A changed
+rule means a new version of the programs. Everyone chooses whether to install it, and nodes with
+different rules do not accept each other's blocks.
 
 ## Wallets
 
 A wallet is one file, encrypted with its password (Argon2id, PBKDF2, AES-256-GCM). The 36
-words restore it from the chain. Signed payments do not expire. A node drops one that no
-block took within 72 blocks, and the wallet can then spend those coins again.
+words restore it from the chain. They stand for 384 random bits and follow BIP-39, extended from
+24 words. A passphrase can be added to them. The wallet then needs both, and nothing reminds you
+of a forgotten one.
+
+Signed payments do not expire. A node drops one that no block took within 72 blocks, and the
+wallet can then spend those coins again.
 
 **Busy days.** When more payments wait than a block holds, miners take the highest fees first.
 A node keeps 300 waiting payments. The wallet raises its fee by itself, up to 50 times the
@@ -95,5 +171,9 @@ or more. Both spend the same coins, so the chain can take only one of them.
 | Encryption | AES-256-GCM |
 | Key derivation | HKDF and PBKDF2 with SHA3-384, Argon2id |
 | Payment proofs | STARK over Goldilocks with 384-bit digests, about 128-bit security against quantum computers by our estimate |
+
+The programs are written in Rust. The libraries for ML-KEM, ML-DSA and AES come from published
+projects and are listed in [CREDITS.md](../CREDITS.md). Tests compare them with the official test
+vectors.
 
 What this does not protect against is in [SECURITY.md](SECURITY.md).

@@ -1,6 +1,6 @@
 [package]
 name = "frith-autolykos"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -8,4 +8,4 @@ publish = false
 description = "Autolykos v2 proof of work, the graphics-card mining lane"
 
 [dependencies]
-blake2 = "=0.10.6"
+blake2 = "=0.11.0"

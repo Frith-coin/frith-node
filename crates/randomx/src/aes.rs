@@ -78,8 +78,8 @@ pub fn frith() -> &'static Keys {
     static KEYS: std::sync::OnceLock<Keys> = std::sync::OnceLock::new();
     KEYS.get_or_init(|| {
         let lanes = |tag: &str| -> Vec<Lane> {
-            let a: [u8; 64] = crate::blake2b(format!("{tag} 0").as_bytes());
-            let b: [u8; 64] = crate::blake2b(format!("{tag} 1").as_bytes());
+            let a = crate::hash512(format!("{tag} 0").as_bytes());
+            let b = crate::hash512(format!("{tag} 1").as_bytes());
             let all = [a, b].concat();
             all.as_chunks::<16>().0.to_vec()
         };

@@ -130,10 +130,25 @@ fn a_competing_branch_holds_payments_above_its_fork() {
         assert!(l.rival().is_none(), "catching up is not a competing branch");
     })
     .unwrap();
+    // Three headers forked where mining was easy cost almost nothing. However often they are
+    // sent, they hold no payment.
+    let other = owner();
+    let cheap = start(&p, &Secrets::generate());
+    let easy: Vec<_> = (0..3)
+        .map(|_| slow(&cheap, &p, other).header.clone())
+        .collect();
+    a.call_blocking(move |l| {
+        for _ in 0..2 {
+            let taken = l.accept_headers(&easy, frith_node::ledger::now());
+            assert_eq!(taken, Ok(false));
+            assert!(l.rival().is_none(), "too little work to compete");
+        }
+        assert!(l.received(paid)[0].settled());
+    })
+    .unwrap();
     // Someone mines a private branch from before the payment and shows its headers. It has
     // less work and forks too deep for its blocks to be stored, but it is still reported.
-    let other = owner();
-    let branch: Vec<Block> = (0..3).map(|_| slow(&b, &p, other)).collect();
+    let branch: Vec<Block> = (0..8).map(|_| fast(&b, &p, other)).collect();
     a.call_blocking(move |l| {
         let headers: Vec<_> = branch.iter().map(|b| b.header.clone()).collect();
         assert_eq!(
@@ -149,7 +164,7 @@ fn a_competing_branch_holds_payments_above_its_fork() {
         .call_blocking(move |l| (l.rival(), l.received(paid).remove(0)))
         .unwrap();
     let rival = rival.expect("the branch is reported");
-    assert_eq!((rival.fork, rival.length), (200, 3));
+    assert_eq!((rival.fork, rival.length), (200, 8));
     assert!(
         r.held && !r.settled(),
         "held until the branch has been gone a while"

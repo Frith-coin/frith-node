@@ -1,7 +1,7 @@
 //! The RandomX virtual machine: program generation and an interpreter.
 //!
 //! Ported from the RandomX reference implementation; see `LICENSE-RandomX`.
-use crate::{Memory, aes, blake2b, fpu};
+use crate::{Memory, aes, fpu, hash256, hash512};
 
 const PROGRAM_SIZE: usize = 256;
 const ITERATIONS: usize = 2048;
@@ -344,13 +344,13 @@ impl Vm {
     /// The 256-bit RandomX hash of `input`.
     pub fn hash(&mut self, input: &[u8]) -> [u8; 32] {
         let keys = self.memory.variant().keys();
-        let mut seed: [u8; 64] = blake2b(input);
+        let mut seed = hash512(input);
         aes::fill1(keys, &mut seed, &mut self.scratchpad);
         self.mode = 0;
         for chain in 0..PROGRAMS {
             self.run(&Program::generate(keys, &seed));
             if chain + 1 < PROGRAMS {
-                seed = blake2b(&self.register_file());
+                seed = hash512(&self.register_file());
             }
         }
         let a = aes::hash1(keys, &self.scratchpad);
@@ -361,7 +361,7 @@ impl Vm {
             };
             *reg = [lane(0), lane(1)];
         }
-        blake2b(&self.register_file())
+        hash256(&self.register_file())
     }
     fn register_file(&self) -> [u8; 256] {
         let mut out = [0u8; 256];

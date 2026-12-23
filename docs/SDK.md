@@ -21,13 +21,18 @@ transactions travel as files (`Unsigned::from_bytes`, `Proven::bytes`).
 
 ```rust
 let node = frith_sdk::Node::open("hot")?;              // watch-only wallet
-let plan = node.plan(&[("frx1...", 25_000_000)]).await?; // 0.25 coins, in base units
+let plan = node.plan(&[("frith1...", 25_000_000)]).await?; // 0.25 coins, in base units
 let signer = frith_sdk::Signer::open("cold", password)?;
 let reviewed = plan.review(&signer)?;
 println!("{}", reviewed.review());                     // person reads, types the code
 let tx = signer.sign(reviewed.authorize(&typed_code)?)?;
 let id = node.submit(&tx).await?;
 ```
+
+A payment spends at most two received amounts from one address. When it needs more,
+`Node::plan` says to join them first. `Node::join(amount)` pays them together inside the wallet.
+Call it again after each block until it sends nothing, then plan the payment. A watch-only wallet
+cannot do this, so plan payments to its own address and sign them.
 
 On a busy network, `Node::sending` lists the payments no block has yet, `Node::plan_with_fee`
 sets the fee, and `Node::plan_faster` plans a waiting payment again at a higher one. Both spend

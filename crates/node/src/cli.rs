@@ -87,6 +87,9 @@ Use the wallet in the node's folder:
                                  itself; a higher one passes a queue
   pay-many FILE [fee COINS]      preview up to 15 payments, one ADDRESS AMOUNT a line
   confirm CODE                   send the payment previewed under CODE
+  join AMOUNT                    a payment spends at most two received amounts; this pays
+                                 enough of them together, to this wallet, for a payment of
+                                 AMOUNT. Each step costs a fee. Repeat once a block has them
   sending                        payments that no block has yet
   faster TXID                    preview the same payment at a higher fee, in its place
   received FROM_HEIGHT           payments received, and how final each is
@@ -137,7 +140,7 @@ Passwords are read from FRITH_PASSWORD. Control keys in the node's folder: with
 control-read.seed alone a program only reads; control-wallet.seed also pays; control.seed
 does everything. Give a program only the key it needs, with control.txt and network.txt.";
 /// Commands that the tool passes to the node on this computer.
-const NODE_COMMANDS: [&str; 26] = [
+const NODE_COMMANDS: [&str; 27] = [
     "status",
     "explorer",
     "block",
@@ -150,6 +153,7 @@ const NODE_COMMANDS: [&str; 26] = [
     "pay",
     "pay-many",
     "confirm",
+    "join",
     "received",
     "sent",
     "sending",
@@ -1277,7 +1281,7 @@ fn required(line: &str) -> Role {
     let mut words = line.split_whitespace().skip_while(|w| *w == "json");
     match words.next() {
         Some(
-            "pay" | "pay-many" | "faster" | "confirm" | "request" | "submit" | "release"
+            "pay" | "pay-many" | "faster" | "confirm" | "join" | "request" | "submit" | "release"
             | "publish" | "address" | "origin",
         ) => Role::Wallet,
         Some(
@@ -1288,9 +1292,9 @@ fn required(line: &str) -> Role {
     }
 }
 /// Commands with a JSON form, for an exchange's own systems on the same computer.
-const JSON_COMMANDS: [&str; 21] = [
+const JSON_COMMANDS: [&str; 22] = [
     "release", "status", "pools", "received", "sent", "sending", "validate", "block", "pay",
-    "pay-many", "faster", "confirm", "account", "mempool", "request", "submit", "publish",
+    "pay-many", "faster", "confirm", "join", "account", "mempool", "request", "submit", "publish",
     "address", "origin", "work", "mined",
 ];
 /// Optional `control-wallet.limit`: `COINS HOURS`, the most the wallet control key may pay
@@ -1334,6 +1338,7 @@ impl Limit {
             ["publish"] => return Ok(fees.publish),
             // What it pays was counted with the first; a dearer fee each time was not.
             ["faster", _] => return Ok(fees.faster),
+            ["join", _] => return Ok(fees.fee.saturating_mul(JOINS as u64)),
             _ => return Ok(0),
         };
         Ok(paid.saturating_add(fee))
@@ -2371,7 +2376,7 @@ async fn command(
             };
             let key = ledger.call(|l| l.record_key()).await?;
             let addresses: Vec<String> = to.iter().map(|(a, _)| a.to_string()).collect();
-            let answer = hand_over(dir, ledger, online, tx, Some(to), json).await?;
+            let handed = hand_over(dir, ledger, online, tx, Some(to)).await?;
             // The payment is out already, so a full disk is no reason to report it as failed.
             for a in addresses.iter().filter(|_| key.is_some()) {
                 let key = key.as_ref().expect("a wallet's key");
@@ -2380,7 +2385,43 @@ async fn command(
                     let _ = book::remember_exchange(dir, key, a);
                 }
             }
-            return Ok(answer);
+            return Ok(handed_over(handed, json));
+        }
+        ["join", value] => {
+            let (value, fee) = (amount(value)?, costs.fee);
+            let groups = ledger.call(move |l| l.apart(value, fee)).await?.map_err(wallet)?;
+            let (all, until) = (groups.len(), Instant::now() + JOIN_TIME);
+            let mut sent = vec![];
+            for notes in groups.into_iter().take(JOINS) {
+                if Instant::now() > until {
+                    break;
+                }
+                let made = ledger.call(move |l| l.join(&notes, fee)).await?.map_err(wallet);
+                let handed = match made {
+                    Ok((tx, to)) => hand_over(dir, ledger, online, tx, Some(vec![to])).await,
+                    Err(e) => Err(e),
+                };
+                match handed {
+                    Ok((id, taken)) => {
+                        sent.push(id);
+                        // A full network is no place for more of them.
+                        if !taken {
+                            break;
+                        }
+                    }
+                    Err(e) if sent.is_empty() => return Err(e),
+                    Err(_) => break,
+                }
+            }
+            return Ok(match (json, sent.len()) {
+                (true, n) => json!({ "sent": sent, "fee": fee, "left": all - n }).to_string(),
+                (_, 0) => "nothing to join: one payment can spend that already".into(),
+                (_, n) => format!(
+                    "{n} payment(s) to this wallet, each at a fee of {}; once a block has them, \
+                     pay, or join again",
+                    coins(fee)
+                ),
+            });
         }
         ["request", ref rest @ ..] => {
             let (rest, fee) = named_fee(rest)?;
@@ -2412,8 +2453,15 @@ async fn command(
         _ => return Err(fail("unknown command")),
     }
     .map_err(wallet)?;
-    hand_over(dir, ledger, online, tx, None, json).await
+    Ok(handed_over(
+        hand_over(dir, ledger, online, tx, None).await?,
+        json,
+    ))
 }
+/// Payments that one `join` makes at most, and how long it goes on: each takes a second or
+/// more to prove, and the command must answer within a minute.
+const JOINS: usize = 20;
+const JOIN_TIME: Duration = Duration::from_secs(30);
 /// Whom `pay ADDRESS AMOUNT` or `pay-many ADDRESS AMOUNT ...` pays.
 fn recipients(words: &[&str]) -> Result<Vec<(Address, u64)>> {
     let list = match words {
@@ -2436,15 +2484,14 @@ fn recipients(words: &[&str]) -> Result<Vec<(Address, u64)>> {
     list.chunks(2).map(pay).collect()
 }
 /// Gives a signed payment to the network and follows it. When the network is full it waits
-/// here, and goes out by itself once there is room.
+/// here, and goes out by itself once there is room. Returns its id and whether it went out.
 async fn hand_over(
     dir: &Path,
     ledger: &Handle,
     online: &Online,
     tx: Tx,
     to: Option<Vec<(Address, u64)>>,
-    json: bool,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let id = {
         let chain = ledger.call(|l| *l.chain.chain_id()).await?;
         hex(&tx.id(&chain))
@@ -2458,11 +2505,14 @@ async fn hand_over(
         Err(Rejected::Invalid(e)) => return Err(fail(format!("{e:?}"))),
     };
     follow(dir, ledger, tx, to, sent).await?;
-    Ok(match (json, sent) {
+    Ok((id, sent))
+}
+fn handed_over((id, sent): (String, bool), json: bool) -> String {
+    match (json, sent) {
         (true, _) => json!({ "sent": [id], "waits_for_room": !sent }).to_string(),
         (_, true) => format!("sent {id}"),
         _ => format!("the network is full: {id} waits here and goes out when there is room"),
-    })
+    }
 }
 /// How long a miner that already works on the tip waits for a new one before it is given
 /// the same height again, with the transactions that came meanwhile.
@@ -3187,6 +3237,7 @@ mod tests {
         assert_eq!(cost("faster TXID"), 14);
         assert!(Limit::cost("pay ADDRESS 1 fee many", &fees).is_err());
         assert_eq!(cost("publish"), 70);
+        assert_eq!(cost("join 5"), 7 * JOINS as u64);
         assert_eq!(cost("confirm CODE"), 0);
     }
     #[test]
@@ -3207,6 +3258,7 @@ mod tests {
             "pay ADDRESS 1",
             "faster TXID",
             "confirm CODE",
+            "join 5",
             "origin TXID",
         ] {
             assert_eq!(required(line), Role::Wallet, "{line}");
@@ -3435,6 +3487,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(files(), 0);
+
+        // The allocations came in parts: more than two are joined before they pay as one.
+        let (own, some) = (mine.call(|l| l.address_at(0)), 1_000 * COIN);
+        let own = own.await.unwrap().unwrap();
+        let split = mine.call(move |l| {
+            l.create_many(&[(own.clone(), some), (own.clone(), some), (own, some)], 10)
+        });
+        let split = split.await.unwrap().unwrap();
+        near.submit(split).await.unwrap().unwrap();
+        block(&mine).await;
+        let whole = run("status".into()).await.unwrap()["spendable"].as_u64();
+        let most = coins(whole.unwrap() - 1_000);
+        let refused = run(format!("pay {to} {most}")).await.unwrap_err();
+        assert!(refused.contains("join them first"), "{refused}");
+        let mut rounds = 0;
+        while let Some(n) = run(format!("join {most}")).await.unwrap()["sent"]
+            .as_array()
+            .filter(|s| !s.is_empty())
+        {
+            assert!(n.len() <= 3 && rounds < 5);
+            let waiting = run("sending".into()).await.unwrap();
+            assert_eq!(
+                (
+                    waiting[0]["amount"].as_u64(),
+                    waiting.as_array().unwrap().len()
+                ),
+                (Some(0), n.len())
+            );
+            block(&mine).await;
+            rounds += 1;
+        }
+        assert!(rounds > 0);
+        run(format!("pay {to} {most}")).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
     async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
@@ -3572,6 +3657,7 @@ mod tests {
             "pay",
             "pay-many",
             "confirm",
+            "join",
             "request",
             "submit",
             "release",
@@ -3616,7 +3702,7 @@ mod tests {
         };
         let (held, online) = (Holding::default(), Online::new());
         for _ in 0..4_000 {
-            let mut line = vec![words[pick(26)]];
+            let mut line = vec![words[pick(27)]];
             line.extend((0..pick(5)).map(|_| words[pick(words.len())]));
             let line = line.join(" ");
             let _ = Limit::cost(&line, &Fees::default());

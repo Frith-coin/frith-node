@@ -6,10 +6,7 @@
 mod avx2;
 
 use argon2::{Algorithm, Argon2, AssociatedData, ParamsBuilder, Version};
-use blake2::{
-    Blake2b512, Blake2bVar, Digest,
-    digest::{Update, VariableOutput},
-};
+use blake2::{Blake2b256, Blake2b512, Digest};
 
 pub use argon2::Block;
 const WORDS: usize = Block::SIZE / 8;
@@ -44,14 +41,12 @@ impl Lane<'_> {
                 }
             }
             avx2::fill(memory);
-            let mut h = Blake2bVar::new(32).expect("valid length");
-            h.update(&32u32.to_le_bytes());
+            let mut h = Blake2b256::new();
+            h.update(32u32.to_le_bytes());
             for w in memory[memory.len() - 1].as_ref() {
-                h.update(&w.to_le_bytes());
+                h.update(w.to_le_bytes());
             }
-            let mut out = [0; 32];
-            h.finalize_variable(&mut out).expect("matching length");
-            return Ok(out);
+            return Ok(h.finalize().into());
         }
         self.portable(memory, salt, input)
     }
@@ -81,12 +76,12 @@ impl Lane<'_> {
         let mut h = Blake2b512::new();
         // Lanes, output length, memory, passes, version 0x13, type Argon2id.
         for n in [1, 32, self.blocks, 1, 0x13, 2] {
-            Digest::update(&mut h, n.to_le_bytes());
+            h.update(n.to_le_bytes());
         }
         for part in [input, salt, self.secret, self.data] {
             let len = u32::try_from(part.len()).map_err(|e| e.to_string())?;
-            Digest::update(&mut h, len.to_le_bytes());
-            Digest::update(&mut h, part);
+            h.update(len.to_le_bytes());
+            h.update(part);
         }
         Ok(h.finalize().into())
     }

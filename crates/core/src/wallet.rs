@@ -29,6 +29,8 @@ pub enum Error {
     Address,
     Amount,
     Funds,
+    /// The coins are there, but in more pieces than one payment can spend.
+    Pieces,
     /// This wallet copy does not hold the key for the requested action.
     KeyMissing,
     Unknown,
@@ -41,7 +43,11 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Error::Address => "not a valid Frith address",
             Error::Amount => "the amount must be above zero, with at most 8 decimal places",
-            Error::Funds => "not enough spendable coins in one address for the amount and fee",
+            Error::Funds => "not enough spendable coins for the amount and fee",
+            Error::Pieces => {
+                "one payment can spend two received amounts, and this one needs more: join them \
+                 first"
+            }
             Error::KeyMissing => "this wallet only watches and cannot sign",
             Error::Unknown => "the plan is not for this wallet or this network",
             Error::Proof => "the payment's proof could not be made",
@@ -930,8 +936,55 @@ impl Wallet {
             return Err(Error::Amount);
         }
         let need = self.need(to, fee)?;
-        let notes = Self::select_one_address(self.unspent(v.spent), need)?;
-        self.plan(notes, to, fee)
+        let notes = Self::select_one_address(self.unspent(v.spent), need);
+        let notes = notes.map_err(|e| match self.balance(v.spent) >= need {
+            true => Error::Pieces,
+            false => e,
+        });
+        self.plan(notes?, to, fee)
+    }
+    /// What to [`Wallet::join`] so that a later payment can spend `amount` and `fee`: groups
+    /// of one or two notes, by nullifier. Each round leaves about half the pieces; none are
+    /// named once one payment can do it.
+    pub fn apart(&self, v: &View, amount: u64, fee: u64) -> Result<Vec<Vec<Hash>>, Error> {
+        let need = amount.checked_add(fee).ok_or(Error::Amount)?;
+        let mut free = self.unspent(v.spent);
+        if Self::select_one_address(free.clone(), need).is_ok() {
+            return Ok(vec![]);
+        }
+        free.sort_by_key(|o| std::cmp::Reverse(o.note.value));
+        let mut groups: std::collections::BTreeMap<u32, Vec<Hash>> = Default::default();
+        let mut held = 0u64;
+        for (i, o) in free.into_iter().enumerate() {
+            if held >= need {
+                break;
+            }
+            // Every piece after the second takes one more payment, and its fee, to join.
+            let cost = if i < 2 { 0 } else { fee };
+            held = held.saturating_add(o.note.value.saturating_sub(cost));
+            let group = groups.entry(o.origin.address).or_default();
+            group.push(o.nullifier);
+        }
+        if held < need {
+            return Err(Error::Funds);
+        }
+        // A lone note stays where it is, unless another address holds it.
+        let pairs = groups.iter().flat_map(|(address, notes)| {
+            let pairs = notes.chunks(2).filter(|p| p.len() == 2 || *address != 0);
+            pairs.map(<[Hash]>::to_vec)
+        });
+        Ok(pairs.collect())
+    }
+    /// Pays the notes with these nullifiers, all of one address, as one to this wallet's main
+    /// address. Returns whom and what it paid as well.
+    pub fn join(&self, v: &View, notes: &[Hash], fee: u64) -> Result<(Tx, (Address, u64)), Error> {
+        let other = |n: &Hash| !notes.contains(n) || (v.spent)(n);
+        let notes = self.unspent(&other);
+        let total: u64 = notes.iter().map(|n| n.note.value).sum();
+        let rest = total.checked_sub(fee).ok_or(Error::Funds)?;
+        let to = (self.secrets.address()?, rest);
+        let plan = self.plan(notes, std::slice::from_ref(&to), fee)?;
+        Ok((self.build(v, plan)?, to))
     }
     /// What paying `to` takes from the wallet, if it may be paid at all.
     fn need(&self, to: &[(Address, u64)], fee: u64) -> Result<u64, Error> {
@@ -1307,6 +1360,53 @@ mod tests {
             assert!(plan.notes.iter().all(|n| n.note.value > 1));
         }
         println!("three plans among 5,000 dust notes: {:?}", start.elapsed());
+    }
+
+    /// A miner's many small rewards: too many pieces for one payment, until they are joined.
+    #[test]
+    fn small_pieces_are_joined_until_one_payment_can_spend_them() {
+        let p = Params::test([Hash::ZERO, Hash([1; 48]), Hash([2; 48])]);
+        let secrets = Secrets::generate();
+        let to = [(Secrets::generate().address().unwrap(), 4_500)];
+        let (fee, mut rounds, mut values) = (10, vec![], vec![1_000; 7]);
+        values.extend([5; 100]);
+        loop {
+            let (w, tree) = holding(&p, secrets.clone(), &values);
+            let v = View {
+                params: &p,
+                tree: &tree,
+                spent: &|_| false,
+            };
+            let groups = w.apart(&v, to[0].1, fee).unwrap();
+            let pays = w.pay_plan(&v, &to, fee);
+            assert_eq!(pays.err(), (!groups.is_empty()).then_some(Error::Pieces));
+            if groups.is_empty() {
+                break;
+            }
+            rounds.push(groups.len());
+            for notes in groups {
+                let (tx, (me, value)) = w.join(&v, &notes, fee).unwrap();
+                tx.check(&p, &p.chain_id()).unwrap();
+                assert_eq!((me, tx.fee), (secrets.address().unwrap(), fee));
+                assert!(notes.iter().all(|n| tx.nullifiers.contains(n)));
+                for n in w.notes.iter().filter(|n| notes.contains(&n.nullifier)) {
+                    let at = values.iter().position(|v| *v == n.note.value).unwrap();
+                    values.remove(at);
+                }
+                values.push(value);
+            }
+        }
+        // Five pieces are enough: two joins, then one, and the last two pay together.
+        assert_eq!(rounds, [2, 1]);
+        let (w, tree) = holding(&p, secrets, &values);
+        let spent: &dyn Fn(&Hash) -> bool = &|_| false;
+        let v = View {
+            params: &p,
+            tree: &tree,
+            spent,
+        };
+        assert_eq!(w.apart(&v, 100_000, fee).err(), Some(Error::Funds));
+        assert_eq!(w.apart(&v, u64::MAX, fee).err(), Some(Error::Amount));
     }
 
     /// Paid again, a payment spends the same notes whatever else the wallet holds, so nobody
