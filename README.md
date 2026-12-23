@@ -4,7 +4,7 @@
 
 ![The Frith wallet, with sample figures](docs/wallet.png)
 
-Frith is an Old English word for peace and safety. You need no bank, no account and nobody's
+Frith means protection and sanctuary. You need no bank, no account and nobody's
 permission to use it.
 
 **[Read the white paper](docs/frith.pdf)**
