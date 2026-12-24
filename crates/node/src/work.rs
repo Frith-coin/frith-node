@@ -9,7 +9,6 @@ use frith_core::{
     Hash, decode, encode, hex,
     params::{LANES, Params, Pow},
     tx::Header,
-    wallet::Address,
 };
 use serde_json::Value;
 use std::{
@@ -28,23 +27,16 @@ const RETRY: Duration = Duration::from_secs(3);
 
 /// Who is paid, and what mines.
 pub struct Setup {
-    /// The wallet's folder: its `address.txt` is paid, and `network.txt` names the network.
-    pub wallet: PathBuf,
+    /// The wallet key that is paid.
+    pub owner: Hash,
+    /// The miner's own folder: its Tor state, the pools it knows, and `network.txt`.
+    pub dir: PathBuf,
     /// One entry for each lane mined on the processor and for each graphics card.
     pub rigs: Vec<(u8, Option<Card>)>,
     /// Test builds only: loopback, on the fast private chain.
     pub local: bool,
 }
 impl Setup {
-    fn read(&self) -> Result<(Params, Address)> {
-        let params = load_params(&self.wallet, self.local)?;
-        let address = std::fs::read_to_string(self.wallet.join("address.txt"))
-            .map_err(|e| fail(format!("no wallet in {}: {e}", self.wallet.display())))?;
-        let address = address
-            .parse()
-            .map_err(|e| fail(format!("address.txt: {e}")))?;
-        Ok((params, address))
-    }
     fn memory(pow: Pow) -> Memory {
         Memory::new(pow == Pow::Real)
     }
@@ -53,8 +45,8 @@ impl Setup {
 /// Mines for `pool`, an `ID@HOST:PORT` or the ID of a pool used before, until it breaks its
 /// terms.
 pub async fn for_pool(setup: Setup, pool: &str, max_fee_ppm: u32, accept: bool) -> Result<()> {
-    let (params, address) = setup.read()?;
-    let dir = &setup.wallet;
+    let params = load_params(&setup.dir, setup.local)?;
+    let dir = &setup.dir;
     let file = dir.join(POOL_SERVERS);
     let known: Vec<PeerAddr> = match std::fs::read_to_string(&file) {
         Ok(text) => text.lines().filter_map(|l| l.parse().ok()).collect(),
@@ -83,8 +75,7 @@ pub async fn for_pool(setup: Setup, pool: &str, max_fee_ppm: u32, accept: bool) 
         true => Transport::Loopback,
         false => {
             console::say("Connecting to Tor...");
-            // Apart from the wallet program's own Tor state, which it may be using.
-            Transport::tor(&dir.join("miner-tor"), &bridges(dir)?).await?
+            Transport::tor(&dir.join("tor"), &bridges(dir)?).await?
         }
     };
     // The pool's terms as last accepted, so a change is noticed across restarts.
@@ -105,7 +96,7 @@ pub async fn for_pool(setup: Setup, pool: &str, max_fee_ppm: u32, accept: bool) 
         params: params.clone(),
         pow: params.pow,
         pool: id,
-        owner: address.owner,
+        owner: setup.owner,
         lane: *lane,
         max_fee_ppm,
         memory: memory.clone(),
@@ -237,7 +228,7 @@ pub fn rates(from: &[u64; LANES], to: &[u64; LANES], secs: f64) -> String {
 /// Mines without a pool, on work from the running node whose folder is `node`; each block
 /// found pays the wallet. Returns only if this computer cannot hash.
 pub async fn for_node(setup: Setup, node: &Path) -> Result<()> {
-    let (params, address) = setup.read()?;
+    let params = load_params(&setup.dir, setup.local)?;
     let stats = WorkerStats::default();
     tokio::spawn(progress(stats.clone(), false));
     let memory = Setup::memory(params.pow);
@@ -247,7 +238,7 @@ pub async fn for_node(setup: Setup, node: &Path) -> Result<()> {
         Box::pin(on_node(
             node,
             &params,
-            address.owner,
+            setup.owner,
             *lane,
             card.clone(),
             memory.clone(),

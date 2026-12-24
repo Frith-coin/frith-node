@@ -3,10 +3,7 @@
 //! There is no code path that resolves names or opens a direct public connection.
 use arti_client::{
     StreamPrefs, TorClient, TorClientConfig,
-    config::{
-        BridgeConfigBuilder, CfgPath, Reconfigure, TorClientConfigBuilder,
-        pt::TransportConfigBuilder,
-    },
+    config::{BridgeConfigBuilder, CfgPath, TorClientConfigBuilder, pt::TransportConfigBuilder},
 };
 use frith_core::Hash;
 use futures::StreamExt;
@@ -296,6 +293,14 @@ impl Transport {
     /// program. Frith's own post-quantum channel runs inside, so a bridge sees only
     /// disguised Tor traffic.
     pub async fn tor(directory: &Path, bridges: &[String]) -> Result<Self> {
+        Self::tor_within(directory, bridges, DIRECT_WAIT, BRIDGE_WAIT).await
+    }
+    async fn tor_within(
+        directory: &Path,
+        bridges: &[String],
+        direct_wait: Duration,
+        bridge_wait: Duration,
+    ) -> Result<Self> {
         set_aside_damaged(&directory.join("state"));
         #[cfg(unix)]
         {
@@ -330,21 +335,10 @@ impl Transport {
             "direct" => vec![(false, LONG_WAIT)],
             "bridges" if bridged.is_some() => vec![(true, LONG_WAIT)],
             "bridges" => return Err(other("FRITH_TOR=bridges needs a bridges.txt")),
-            "" | "auto" if recent => vec![(true, BRIDGE_WAIT), (false, DIRECT_WAIT)],
-            "" | "auto" => vec![(false, DIRECT_WAIT), (true, BRIDGE_WAIT)],
+            "" | "auto" if recent => vec![(true, bridge_wait), (false, direct_wait)],
+            "" | "auto" => vec![(false, direct_wait), (true, bridge_wait)],
             _ => return Err(other("FRITH_TOR must be auto, direct or bridges")),
         };
-        let client = TorClient::builder()
-            .config(direct.clone())
-            .create_unbootstrapped_async()
-            .await
-            .map_err(|e| match e.to_string().contains("permissions") {
-                true => other(format!(
-                    "{e}; Tor needs {} and every folder above it closed to other accounts",
-                    directory.display()
-                )),
-                false => other(e),
-            })?;
         let mut last = other("no way to reach Tor: add bridges.txt");
         for (use_bridges, wait) in order {
             let config = match (use_bridges, &bridged) {
@@ -352,12 +346,22 @@ impl Transport {
                 (true, Some(b)) => b,
                 (true, None) => continue,
             };
-            client
-                .reconfigure(config, Reconfigure::AllOrNothing)
-                .map_err(other)?;
             if use_bridges {
                 println!("Connecting to Tor through bridges...");
             }
+            // A client that failed to connect gives up its lock on the state files, without
+            // which it can't turn to bridges, so each try has its own.
+            let client = TorClient::builder()
+                .config(config.clone())
+                .create_unbootstrapped_async()
+                .await
+                .map_err(|e| match e.to_string().contains("permissions") {
+                    true => other(format!(
+                        "{e}; Tor needs {} and every folder above it closed to other accounts",
+                        directory.display()
+                    )),
+                    false => other(e),
+                })?;
             match tokio::time::timeout(wait, client.bootstrap()).await {
                 Ok(Ok(())) => {
                     match use_bridges {
@@ -597,6 +601,39 @@ fn forget_meetings(state: &Path, period: u64) {
 
 #[cfg(test)]
 mod tests {
+    use super::Transport;
+    use std::time::Duration;
+
+    /// 192.0.2.1 is reserved for examples, so no try can succeed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bridges_are_tried_after_a_direct_try_fails() {
+        let dir = std::env::temp_dir().join(format!("frith-bridges-{}", std::process::id()));
+        let bridge = format!("192.0.2.1:443 {}", "A".repeat(40));
+        let (soon, later) = (Duration::from_millis(50), Duration::from_millis(500));
+        let end = Transport::tor_within(&dir, &[bridge], soon, later).await;
+        let why = end.err().expect("no such bridge").to_string();
+        assert!(why.contains("in time"), "{why}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+    /// `FRITH_BRIDGES` names a file of real bridges; `lyrebird` must be beside the test.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "connects to Tor through real bridges"]
+    async fn real_bridges_work_after_a_direct_try_fails() {
+        let dir = std::env::temp_dir().join(format!("frith-real-{}", std::process::id()));
+        let file = std::env::var("FRITH_BRIDGES").expect("a file of bridges");
+        let lines = std::fs::read_to_string(file).unwrap();
+        let lines: Vec<String> = lines
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(String::from)
+            .collect();
+        let start = std::time::Instant::now();
+        let end =
+            Transport::tor_within(&dir, &lines, Duration::from_secs(1), super::BRIDGE_WAIT).await;
+        assert!(end.is_ok(), "{:?}", end.err());
+        assert!(dir.join("bridged").exists());
+        println!("connected through bridges after {:?}", start.elapsed());
+    }
     #[tokio::test]
     async fn an_unanswered_call_is_made_again_and_a_refused_one_ends() {
         let made = std::cell::Cell::new(0);

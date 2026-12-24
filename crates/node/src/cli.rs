@@ -3044,8 +3044,12 @@ fn show_words(dir: &Path) -> Result<()> {
 pub fn node_dir() -> PathBuf {
     data_dir().join("node")
 }
+/// Where the miner of this computer keeps its own files.
+pub fn miner_dir() -> PathBuf {
+    data_dir().join("miner")
+}
 /// Makes `dir`, with the `network.txt` of this package if it has none.
-fn bring_network(dir: &Path) -> Result<()> {
+pub fn bring_network(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let here = dir.join("network.txt");
     if let (false, Some(packed)) = (here.exists(), packed_network()) {
