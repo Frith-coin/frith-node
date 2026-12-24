@@ -349,21 +349,15 @@ impl Transport {
             if use_bridges {
                 println!("Connecting to Tor through bridges...");
             }
-            // A client that failed to connect gives up its lock on the state files, without
-            // which it can't turn to bridges, so each try has its own.
-            let client = TorClient::builder()
-                .config(config.clone())
-                .create_unbootstrapped_async()
-                .await
-                .map_err(|e| match e.to_string().contains("permissions") {
-                    true => other(format!(
-                        "{e}; Tor needs {} and every folder above it closed to other accounts",
-                        directory.display()
-                    )),
-                    false => other(e),
-                })?;
-            match tokio::time::timeout(wait, client.bootstrap()).await {
-                Ok(Ok(())) => {
+            let tried = reach_tor(config.clone(), wait).await;
+            match tried.map_err(|e| match e.to_string().contains("permissions") {
+                true => other(format!(
+                    "{e}; Tor needs {} and every folder above it closed to other accounts",
+                    directory.display()
+                )),
+                false => e,
+            })? {
+                Ok(client) => {
                     match use_bridges {
                         true if !recent => drop(std::fs::write(&marker, b"")),
                         true => {}
@@ -371,8 +365,7 @@ impl Transport {
                     }
                     return Ok(Self::Tor(client, Arc::new(directory.join("state"))));
                 }
-                Ok(Err(e)) => last = other(e),
-                Err(_) => last = Error::new(ErrorKind::TimedOut, "Tor did not connect in time"),
+                Err(e) => last = e,
             }
             if !use_bridges && bridged.is_some() {
                 println!("Tor did not answer directly; it may be blocked here.");
@@ -576,6 +569,48 @@ async fn launch(
     })
 }
 
+/// The runtime of one try to reach Tor.
+struct Try(Option<tokio::runtime::Runtime>);
+impl Drop for Try {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+/// One try to reach Tor; the outer error means that it could not even start. What a failed
+/// client leaves running keeps the next one from connecting, so each has its own runtime,
+/// which ends with it.
+async fn reach_tor(
+    config: TorClientConfig,
+    wait: Duration,
+) -> Result<Result<Arc<TorClient<PreferredRuntime>>>> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    let mut own = Try(Some(builder.enable_all().build()?));
+    let job = own.0.as_ref().expect("just made").spawn(async move {
+        let client = TorClient::builder().config(config);
+        let client = client.create_unbootstrapped_async().await.map_err(other)?;
+        Ok(match tokio::time::timeout(wait, client.bootstrap()).await {
+            Ok(Ok(())) => Ok(client),
+            Ok(Err(e)) => Err(other(e)),
+            Err(_) => Err(Error::new(
+                ErrorKind::TimedOut,
+                "Tor did not connect in time",
+            )),
+        })
+    });
+    let end = job.await.map_err(other)?;
+    let runtime = own.0.take().expect("still here");
+    match end {
+        // The client needs its runtime for as long as the program runs.
+        Ok(Ok(_)) => std::mem::forget(runtime),
+        _ => {
+            let stop = move || runtime.shutdown_timeout(Duration::from_secs(10));
+            tokio::task::spawn_blocking(stop).await.map_err(other)?;
+        }
+    }
+    end
+}
 fn forget_meetings(state: &Path, period: u64) {
     for dir in [state.join("keystore").join("hss"), state.join("hss")] {
         let Ok(entries) = std::fs::read_dir(&dir) else {
