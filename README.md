@@ -172,6 +172,16 @@ released, and nobody can release one early.
 
 More in [Security and known limits](docs/SECURITY.md).
 
+## Start mining
+
+[Get the miner](https://github.com/Frith-coin/frith-miner) and mine for a pool or through your own
+node. Frith Pool, run by the maker of Frith, charges no fee. Its site opens in
+[Tor Browser](https://www.torproject.org/download/):
+
+    http://frip6qcrcuhfnajjywwababwy7puacccdcrmzbzvqjjpw5ezukzofzqd.onion
+
+Its mining addresses are in the [miner's guide](https://github.com/Frith-coin/frith-miner#frith-pool).
+
 ## Documents
 
 - [White paper](docs/frith.pdf)
