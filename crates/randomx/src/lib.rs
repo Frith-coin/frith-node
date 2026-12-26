@@ -16,6 +16,8 @@ mod superscalar;
 mod vm;
 
 use blake2::{Blake2b256, Blake2b512, Digest};
+#[cfg(windows)]
+pub use pages::win as large_pages;
 use std::sync::Arc;
 pub use vm::Vm;
 

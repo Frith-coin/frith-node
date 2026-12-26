@@ -1524,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "frith-argon"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "argon2",
  "blake2",
@@ -1532,14 +1532,14 @@ dependencies = [
 
 [[package]]
 name = "frith-autolykos"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "blake2",
 ]
 
 [[package]]
 name = "frith-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "frith-gpu"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "frith-autolykos",
  "pollster",
@@ -1574,7 +1574,7 @@ dependencies = [
 
 [[package]]
 name = "frith-node"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "argon2",
  "arti-client",
@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "frith-randomx"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aes",
  "argon2",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "frith-shield"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "getrandom 0.4.4",
  "p3-air",

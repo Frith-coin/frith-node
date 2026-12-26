@@ -15,6 +15,8 @@ use frith_core::{
     pow::{Hasher, autolykos_message, ease, share_part, weight},
     tx::{Header, body_hash},
 };
+#[cfg(windows)]
+pub use frith_randomx::large_pages;
 use frith_randomx::{Dataset, Vm};
 use serde::{Deserialize, Serialize};
 use std::{
