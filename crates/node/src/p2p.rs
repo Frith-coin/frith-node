@@ -28,7 +28,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Semaphore, mpsc, watch},
+    sync::{Semaphore, broadcast, mpsc, watch},
     time::timeout,
 };
 
@@ -1489,6 +1489,8 @@ struct Session {
     slot: Option<u64>,
     source: Hash,
     out: mpsc::Sender<Outgoing>,
+    /// New blocks and transactions this peer has not been told of.
+    events: broadcast::Receiver<Event>,
     wanted: VecDeque<Hash>,
     in_flight: VecDeque<Hash>,
     arrived: Vec<Arrival>,
@@ -1540,7 +1542,7 @@ async fn run(
     };
     shared.links.lock().expect("links").insert(number, link);
     let _registered = Registered(shared.clone(), number);
-    let mut events = shared.ledger.events();
+    let events = shared.ledger.events();
     let mut stopped = shared.stopped.subscribe();
 
     let ledger = shared.ledger.clone();
@@ -1582,6 +1584,7 @@ async fn run(
         // Anyone can open inbound links, so together they count as one source of addresses.
         source: dialed.unwrap_or_else(announced),
         out,
+        events,
         wanted: VecDeque::new(),
         in_flight: VecDeque::new(),
         arrived: vec![],
@@ -1642,11 +1645,10 @@ async fn run(
                     let waiting = !session.in_flight.is_empty() || session.partial.is_some();
                     session.asked_blocks.store(waiting, Ordering::Relaxed);
                 }
-                e = events.recv() => {
-                    use tokio::sync::broadcast::error::RecvError;
+                e = session.events.recv() => {
+                    use broadcast::error::RecvError;
                     match e {
-                        Ok(Event::Tip(id)) => session.announce(id).await?,
-                        Ok(Event::Public(id)) => session.send(&Message::HaveTx(id)).await?,
+                        Ok(e) => session.tell(e).await?,
                         Err(RecvError::Lagged(_)) => {}
                         Err(RecvError::Closed) => return Ok(()),
                     }
@@ -2052,6 +2054,12 @@ impl Session {
             Ok(())
         }
     }
+    async fn tell(&self, e: Event) -> Result<()> {
+        match e {
+            Event::Tip(id) => self.announce(id).await,
+            Event::Public(id) => self.send(&Message::HaveTx(id)).await,
+        }
+    }
     /// Sends a new tip as a [`Compact`], or as a bare id if it cannot be read.
     async fn announce(&self, id: Hash) -> Result<()> {
         let cached = self.shared.compact.lock().expect("compact").clone();
@@ -2143,7 +2151,12 @@ impl Session {
                     let header = |id: &Hash| l.chain.header(id).cloned();
                     ids.iter().map_while(header).collect::<Vec<_>>()
                 });
-                self.send(&Message::Headers(headers.await?)).await?;
+                let headers = headers.await?;
+                // A block listed before it is announced would be fetched whole.
+                while let Ok(e) = self.events.try_recv() {
+                    self.tell(e).await?;
+                }
+                self.send(&Message::Headers(headers)).await?;
             }
             Message::Headers(mut headers) => {
                 if headers.len() > MAX_IDS {
@@ -2415,5 +2428,72 @@ mod tests {
         assert_eq!(book.peers.len(), 3);
         assert_eq!(book.peers.values().filter(|k| k.reached()).count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A peer may ask what is new while a block is being added. The block must reach it as
+    /// a compact block first: one it only sees listed is fetched whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_block_is_announced_before_it_is_listed() {
+        let owner = Hash([1; 48]);
+        let params = frith_core::params::Params::test([owner; 3]);
+        let chain = params.chain_id();
+        let l = Handle::start(move || frith_core::chain::Chain::memory(params)).unwrap();
+        // Long intervals: this node says nothing by itself meanwhile.
+        let config = Config {
+            book: None,
+            registry: None,
+            meetings: false,
+            puzzle_bits: 0,
+            probe: Duration::ZERO,
+            cover: Duration::ZERO,
+            ..Config::tor(PathBuf::new(), vec![])
+        };
+        let me = Identity::from_seed(&Hash([2; 48]));
+        let t = Transport::Loopback;
+        let listener = t.listen("test").await.unwrap();
+        let node = Node::start(l.clone(), t.clone(), me, Some(listener), config);
+        let node = node.await.unwrap();
+        let at = node.address().unwrap();
+        let s = t.dial(&at.host, at.port).await.unwrap();
+        let (mut rx, mut tx) = channel::connect(s, &chain, &at.id, None).await.unwrap();
+        // The link is up once it answers.
+        tx.send(&encode(&Message::GetBlocks(vec![]))).await.unwrap();
+        while !matches!(
+            decode(&rx.receive().await.unwrap()),
+            Some(Message::Headers(_))
+        ) {}
+
+        let (adding, started) = tokio::sync::oneshot::channel();
+        let added = l.call(move |l| {
+            adding.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let (mut b, seed) = l.template(0, &|r| vec![(owner, r)]).unwrap();
+            let mut h = frith_core::pow::Hasher::new(frith_core::params::Pow::Test, false);
+            while h.hash(0, &seed, &encode(&b.header)).unwrap() > b.header.target {
+                b.header.nonce += 1;
+            }
+            l.submit_block(&b).unwrap();
+            b.header.id()
+        });
+        let ask = async {
+            started.await.unwrap();
+            tx.send(&encode(&Message::GetBlocks(vec![]))).await.unwrap();
+        };
+        let (id, ()) = tokio::join!(added, ask);
+        let id = id.unwrap();
+        let mut announced = false;
+        loop {
+            match decode(&rx.receive().await.unwrap()) {
+                Some(Message::Compact(b)) => {
+                    announced = decode::<Compact>(&b).unwrap().header.id() == id;
+                }
+                Some(Message::Headers(h)) => {
+                    assert_eq!(h.last().map(Header::id), Some(id));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(announced, "listed before it was announced");
     }
 }
