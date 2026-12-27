@@ -581,7 +581,7 @@ impl Ledger {
         let spent = |n: &Hash| self.chain.state.is_spent(n);
         let at_risk = self.wallet.as_ref().map_or(0, |w| {
             let recent = w.unspent(&spent).into_iter().filter(|o| o.height >= from);
-            recent.map(|o| o.note.value).sum()
+            recent.fold(0u64, |s, o| s.saturating_add(o.note.value))
         });
         Some(CutOff {
             seen,

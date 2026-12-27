@@ -651,7 +651,10 @@ impl Wallet {
         if digest_bytes(&note.commitment()) != *commitment {
             return None;
         }
-        (note.value > 0).then_some((note, reference, sender))
+        // The proof allows no more; a light node, which checks none, may be sent it.
+        (1..=MAX_VALUE)
+            .contains(&note.value)
+            .then_some((note, reference, sender))
     }
     /// Processes blocks in order. `tree` may already contain later leaves; `added` is
     /// where this block's own leaves sit in it ([`crate::chain::Chain::leaves_added`]).
@@ -787,7 +790,9 @@ impl Wallet {
         self.notes.iter().filter(|n| !spent(&n.nullifier)).collect()
     }
     pub fn balance(&self, spent: &dyn Fn(&Hash) -> bool) -> u64 {
-        self.unspent(spent).iter().map(|n| n.note.value).sum()
+        let notes = self.unspent(spent);
+        // A false branch can show a light node more than there is.
+        notes.iter().fold(0, |s, n| s.saturating_add(n.note.value))
     }
     /// Rewards and allocations that cannot be spent yet.
     pub fn waiting(&self) -> u64 {
@@ -1497,6 +1502,22 @@ mod tests {
             );
             assert_eq!(other.open(&s, &cm), None);
         }
+    }
+    /// A light node checks no proof, so a false branch can seal it any amount.
+    #[test]
+    fn impossible_amounts_are_not_believed() {
+        let p = Params::test([Hash::ZERO, Hash([1; 48]), Hash([2; 48])]);
+        let me = Secrets::generate();
+        let w = Wallet::new(me.clone(), &p).unwrap();
+        let opens = |value| {
+            let note = Note::new(w.accounts[0].0.owner(), value);
+            let s = seal_with(&me.address().unwrap(), &note, None, &[1; 32]).unwrap();
+            w.open(&s, &digest_bytes(&note.commitment())).is_some()
+        };
+        assert!(opens(1) && opens(MAX_VALUE));
+        assert!(!opens(0) && !opens(MAX_VALUE + 1) && !opens(u64::MAX));
+        let (w, _) = holding(&p, me.clone(), &[MAX_VALUE; 300]);
+        assert_eq!(w.balance(&|_| false), u64::MAX);
     }
     #[test]
     fn addresses_round_trip_and_reject_damage() {
