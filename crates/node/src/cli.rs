@@ -1314,10 +1314,11 @@ impl Limit {
         let [coins, hours] = text.split_whitespace().collect::<Vec<_>>()[..] else {
             return Err(bad());
         };
-        let hours: u64 = hours.parse().ok().filter(|h| *h > 0).ok_or_else(bad)?;
+        let hours = hours.parse::<u64>().ok().filter(|h| *h > 0);
+        let span = hours.and_then(|h| h.checked_mul(3600)).ok_or_else(bad)?;
         Ok(Some(Self {
             most: amount(coins).map_err(|_| bad())?,
-            span: Duration::from_secs(hours * 3600),
+            span: Duration::from_secs(span),
             spent: Default::default(),
         }))
     }
@@ -1774,9 +1775,11 @@ impl Fees {
     fn now(l: &crate::ledger::Ledger, line: &str) -> Self {
         let least = l.chain.params().min_fee;
         let fee = l.suggested_fee();
-        let again = line
-            .strip_prefix("faster ")
-            .and_then(|id| unhex(id.trim()).ok());
+        // Split as [`command`] splits it, or a spaced one would count as free.
+        let again = match line.split_whitespace().collect::<Vec<_>>()[..] {
+            ["faster", id] => unhex(id).ok(),
+            _ => None,
+        };
         Self {
             least,
             fee,
@@ -2338,7 +2341,7 @@ async fn command(
         ["account"] => {
             let a = ledger.call(|l| l.account()).await?;
             let a = a.ok_or_else(|| fail("no wallet in this node"))?;
-            let total: u64 = a.notes.iter().map(|n| n.1).sum();
+            let total = a.notes.iter().fold(0u64, |s, n| s.saturating_add(n.1));
             let notes: Vec<Value> = a
                 .notes
                 .iter()
@@ -3393,6 +3396,11 @@ mod tests {
             (&first.clone().into(), &"held".into())
         );
         assert_eq!((list[0]["amount"].as_u64(), files()), (Some(5 * COIN), 1));
+        // The wallet key's limit counts a dearer fee however the command is spaced.
+        for line in [format!("faster {first}"), format!(" faster\t{first}")] {
+            let cost = mine.call(move |l| Limit::cost(&line, &Fees::now(l, &line)).unwrap());
+            assert!(cost.await.unwrap() > 0);
+        }
         resend(&dir, &mine, &near, true, &mut followed)
             .await
             .unwrap();
