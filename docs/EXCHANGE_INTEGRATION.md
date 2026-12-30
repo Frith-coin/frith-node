@@ -69,7 +69,7 @@ Each control key allows a different level, and `ctl` uses the strongest key in `
 | Key file | Allows |
 |---|---|
 | `control-read.seed` | status, received, validate, block, pools |
-| `control-wallet.seed` | the above, plus pay, pay-many, faster, join, confirm |
+| `control-wallet.seed` | the above, plus pay, pay-many, faster, join, confirm, signed |
 | `control.seed` | everything, including block import and export |
 
 A deposit monitor needs only `control-read.seed`, `control.txt` and `network.txt` in its
@@ -77,7 +77,9 @@ own folder. It cannot spend.
 
 A file `control-wallet.limit` beside the node's keys, holding `COINS HOURS` (for example
 `50 24`), caps what `control-wallet.seed` may pay out in any such span, fees included; payments count when
-they are prepared. The admin key is never limited. Restarting the node clears the running total.
+they are prepared. The admin key is never limited. The node keeps the running total in
+`control-wallet.spent`, so a restart does not clear it. A node that cannot read either file stops
+and says so, rather than run without the limit.
 
 JSON errors come back as `{"error": "..."}`, and `ctl` exits with a non-zero status.
 
@@ -138,7 +140,9 @@ curve:
     payload whose `hex_bytes` are the planned payment. Write those bytes to a file, sign
     it on the offline machine with `frith-sdk sign`, and pass the signed file's bytes,
     hex-encoded, as `hex_bytes` of the one signature to `/construction/combine`. The
-    combine step checks that the signed transaction is the planned one.
+    combine step has the node check the signed file against the plan: the same notes, fee and
+    change. The file of another payment is refused. A signed payment hides whom it pays, so
+    when another of the node's plans fits it too, it is refused as well: plan and sign again.
 - `/construction/derive` is not supported: an address holds an ML-KEM key and an owner
   code, not one public key. Read addresses from `ctl DIR address`.
 - `historical_balance_lookup` is false.
@@ -192,6 +196,7 @@ new one to each payer who should not be linked to the others.
 - `ctl DIR address N` shows address N again; `json received` reports `address_index`.
 - The count is kept in `addresses.txt`. A wallet restored elsewhere finds payments to
   addresses up to the count it is given there, so copy that file with the wallet.
+  `frith-sdk watch` copies it; copy it again when the wallet makes more addresses.
 - Each address in use adds one ML-KEM decapsulation per output scanned.
 - One transaction spends notes of one address, so a payment larger than any address
   holds fails with `Funds`. Gather them first by paying the main address from each.
@@ -361,11 +366,15 @@ frith-sdk ctl DIR json confirm CODE
   `code`, the fee, the total and `tells_exchange_sender`. Nothing has been sent at this
   point.
 - `confirm CODE` within 10 minutes sends it and returns
-  `{"sent": ["TXID"], "waits_for_room": false}`.
+  `{"sent": ["TXID"], "waits_for_room": false, "warning": null}`. `warning` is a text when the
+  payment went out but the node could not save its record of it, for example on a full disk.
+  Do not pay again: note the id, free the disk and watch for the payment in a block. `join` and
+  `submit` answer with the same field.
 - A transaction spends at most two notes from one receiving address. If a payout needs more, it
   is refused with "join them first". `join AMOUNT` then pays the wallet's own notes together, up
-  to 20 payments at a time, and answers `{"sent": ["TXID"], "fee": FEE, "left": N}`. Run it again
-  after the next block until `sent` is empty, then make the payout.
+  to 20 payments at a time, and answers `{"sent": ["TXID"], "fee": FEE, "left": N, "height":
+  HEIGHT}`, with the chain's height at that moment. Run it again after the next block until
+  `sent` is empty, then make the payout.
 - Paying another exchange's `frithx1` address tells that exchange this wallet is the
   sender, and the preview says so.
 
@@ -394,7 +403,9 @@ frith-sdk ctl DIR json faster TXID                   # preview it again at a hig
   `confirm` sends it. It spends the same notes, so only one of the two can ever count, and it
   has a new transaction id. It works for `dropped` payments too.
 - With offline signing, `request plan.frq faster TXID` plans it for the signer. The node must
-  have made the first plan since it started, or have sent the payment before.
+  have made the first plan since it started, or have sent the payment before. A signed payment
+  hides whom it pays, so when two of the node's plans fit it, the node does not guess: `faster`
+  is refused, and the payment is planned again by hand.
 - `sending` needs only `control-read.seed`; `faster` needs `control-wallet.seed`, and its whole
   fee counts toward `control-wallet.limit`.
 
@@ -419,8 +430,9 @@ frith-sdk ctl WATCH submit signed.frt           # online: sends it
   sooner. A signed file you decide not to send stays valid: destroy it, and spend one of its
   notes another way.
 - `sign` without a code shows every recipient in full, the amounts, the fee and the
-  network, and refuses a plan that does not return its change to this wallet or
-  that is for another network. Run it again with the code it showed to sign; the code
+  network, and refuses a plan that does not return its change to this wallet, that is for
+  another network, or that pays an exchange address from an ordinary wallet. Run it again with
+  the code it showed to sign; the code
   is tied to that exact file. Proving takes a few seconds.
 - Carry files between the machines by removable media. The plan holds no key; the signed
   file holds a finished transaction, nothing more.

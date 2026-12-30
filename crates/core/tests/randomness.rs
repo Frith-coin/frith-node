@@ -8,7 +8,15 @@ use std::path::Path;
 fn sources() -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut out = vec![];
-    for krate in ["core", "shield", "node", "randomx", "autolykos", "gpu"] {
+    for krate in [
+        "core",
+        "shield",
+        "node",
+        "randomx",
+        "argon",
+        "autolykos",
+        "gpu",
+    ] {
         let dir = root.join(krate).join("src");
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();

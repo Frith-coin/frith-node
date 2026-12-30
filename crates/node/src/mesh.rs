@@ -27,7 +27,11 @@ use crate::{
     cli::{ask, bridges, load_params, stored_seed, unhex},
     transport::{Listener, PeerAddr, RETRY_ACCEPT, Stream, Transport},
 };
-use frith_core::{Hash, decode, hex, tx::Tx, wallet::Address};
+use frith_core::{
+    Hash, decode, hex,
+    tx::Tx,
+    wallet::{Address, Short},
+};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -44,7 +48,8 @@ use tokio::{
 
 pub const ROSETTA_VERSION: &str = "1.4.13";
 const MAX_HEADER: usize = 16 << 10;
-const MAX_BODY: usize = 1 << 20;
+/// Room for a payment to fifteen recipients, about 1.3 MB in the form it is sent in.
+const MAX_BODY: usize = 4 << 20;
 /// Connections served at a time. On the onion service only listed clients use them up.
 const MAX_CONNECTIONS: usize = 16;
 /// Connections that have not proved an identity yet; the oldest makes room for a new one.
@@ -146,7 +151,7 @@ impl Mesh {
         let given = match text.parse::<Address>() {
             Ok(a) => a.short().id,
             Err(_) => {
-                text.parse::<frith_core::wallet::Short>()
+                text.parse::<Short>()
                     .map_err(|_| failure(5, "account_identifier.address is not a Frith address"))?
                     .id
             }
@@ -343,7 +348,9 @@ impl Mesh {
                 let signed = req["signatures"][0]["hex_bytes"]
                     .as_str()
                     .unwrap_or_default();
-                let tx = signed_tx(signed, &unsigned)?;
+                let tx = signed_tx(signed)?;
+                let request = unsigned["request"].as_str().unwrap_or_default();
+                self.node(&["signed", request, signed]).await?;
                 let t = json!({
                     "tx": signed, "id": hex(&tx.id(&self.chain)),
                     "fee": unsigned["fee"], "operations": unsigned["operations"],
@@ -408,23 +415,15 @@ fn held(v: &Value) -> Answer {
         _ => Ok(t),
     }
 }
-/// The transaction `frith-sdk sign` made from the planned payment in `unsigned`.
-fn signed_tx(hex: &str, unsigned: &Value) -> std::result::Result<Tx, Failure> {
-    let bad = || {
+/// The transaction `frith-sdk sign` wrote.
+fn signed_tx(hex: &str) -> std::result::Result<Tx, Failure> {
+    let bytes = frith_core::unhex(hex);
+    bytes.and_then(|b| decode(&b)).ok_or_else(|| {
         failure(
             5,
             "the signature must be the hex bytes of the file frith-sdk sign wrote",
         )
-    };
-    let bytes = frith_core::unhex(hex).ok_or_else(bad)?;
-    let tx: Tx = decode(&bytes).ok_or_else(bad)?;
-    let plan = frith_core::unhex(unsigned["request"].as_str().unwrap_or_default())
-        .and_then(|b| decode::<frith_core::wallet::Request>(&b))
-        .ok_or_else(|| failure(5, "not a payment planned by /construction/payloads"))?;
-    if tx.anchor != plan.anchor || tx.fee != plan.fee {
-        return Err(failure(5, "the signed transaction is not the one planned"));
-    }
-    Ok(tx)
+    })
 }
 /// Positive operations name the recipients; negative ones are this wallet's and are
 /// covered by the notes the node picks.
@@ -446,7 +445,7 @@ fn recipients(ops: &Value) -> std::result::Result<Vec<Value>, Failure> {
         }
         let address = op["account"]["address"]
             .as_str()
-            .filter(|a| a.parse::<Address>().is_ok())
+            .filter(|a| a.parse::<Address>().is_ok() || a.parse::<Short>().is_ok())
             .ok_or_else(|| failure(5, "a recipient is not a Frith address"))?;
         let value = u64::try_from(value).map_err(|_| failure(5, "amount too large"))?;
         to.push(json!({ "address": address, "amount": value }));
@@ -808,6 +807,15 @@ mod tests {
             request(&mut listener.accept().await.unwrap().0).await
         };
         assert_eq!(ask("").await.unwrap().0, "/network/list");
+        // A signed payment to fifteen recipients fits.
+        let body = json!({ "hex_bytes": "0".repeat(1_300_000) }).to_string();
+        let mut s = TcpStream::connect(at).await.unwrap();
+        let sent = tokio::spawn(async move {
+            let head = format!("POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len());
+            s.write_all((head + &body).as_bytes()).await
+        });
+        let read = request(&mut listener.accept().await.unwrap().0).await;
+        assert!(read.is_ok() && sent.await.unwrap().is_ok());
         let refused = ask("origin: http://evil.example\r\n").await;
         assert!(refused.unwrap_err().to_string().contains("web pages"));
     }
@@ -891,6 +899,8 @@ mod tests {
                 json!({"address": b, "amount": 50})
             ]
         );
+        let short = a.parse::<Address>().unwrap().short().to_string();
+        assert!(recipients(&json!([op(&short, "7")])).is_ok());
         // No recipient, too many, a foreign currency, a bad address, an unreadable amount.
         assert!(recipients(&json!([op(&a, "-1")])).is_err());
         let many: Vec<Value> = (0..16).map(|_| op(&a, "1")).collect();
@@ -959,7 +969,7 @@ mod tests {
         assert!(held(&json!(planned)).is_ok());
         let signed = json!({"tx": "00", "id": "ff"}).to_string();
         assert!(held(&json!(signed)).is_ok());
-        assert!(signed_tx("zz", &json!({"request": "00"})).is_err());
+        assert!(signed_tx("zz").is_err());
         for bad in [
             json!("{}"),
             json!("nonsense"),

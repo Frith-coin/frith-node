@@ -279,18 +279,20 @@ fn tampered_wallet_files_do_not_open() {
 }
 
 /// Work checked in parallel while catching up passes and fails exactly as the one-at-a-time
-/// check does: a header just over its target is refused either way.
+/// check does, in every lane: a header just over its target is refused either way.
 #[test]
 fn a_parallel_work_check_agrees_with_the_single_one() {
     use frith_core::pow::{Checker, Hasher, WorkJob};
     let seed = frith_core::hash("parallel-check", &[]);
     let mut single = Hasher::new(Pow::Real, false);
     let (mut good, mut bad) = (vec![], vec![]);
+    let mut header = Block::genesis(&params(Pow::Real), Hash::ZERO).header;
     for i in 0..24u8 {
-        let header = vec![i; 120];
-        let lane = i % 2;
+        let lane = i % LANES as u8;
+        (header.lane, header.nonce) = (lane, i.into());
+        let header = encode(&header);
         let mut target = single.hash(lane, &seed, &header).unwrap();
-        let pass = i % 3 != 0;
+        let pass = i % 4 != 0;
         if !pass {
             // One below the digest: the smallest possible failure.
             let mut k = 31;

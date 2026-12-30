@@ -21,7 +21,7 @@ use frith_core::{
     share::{self, Link},
     tx::PUBLISH_FEES,
     tx::{Block, Header, Tx},
-    wallet::{self as wallet_keys, Address, Kind, Origin, Secrets, Short, Wallet},
+    wallet::{self as wallet_keys, Address, Kind, MAX_ADDRESSES, Origin, Secrets, Short, Wallet},
 };
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use serde_json::{Value, json};
@@ -272,6 +272,12 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     f.write_all(bytes)?;
     f.sync_all()
 }
+/// Replaces a file in one step, so a crash leaves the old one or the new one.
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, bytes)?;
+    std::fs::rename(&temporary, path)
+}
 /// A long-lived random seed kept in the data directory.
 pub fn stored_seed(path: &Path) -> Result<Hash> {
     if !path.exists() {
@@ -297,10 +303,15 @@ pub fn chain_lines(network: &str) -> Vec<&str> {
     lines.sort_unstable();
     lines
 }
+/// The first value of `key=` in a `network.txt` holding `text`.
+fn network_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut lines = text.lines().map(str::trim);
+    let value = lines.find_map(|l| l.strip_prefix(key)?.strip_prefix('='));
+    value.map(str::trim)
+}
 /// Whether a `network.txt` holding `text` describes the main network.
 pub fn names_main(text: &str) -> bool {
-    let kind = text.lines().find_map(|l| l.strip_prefix("network="));
-    kind.is_some_and(|n| n.trim() == "main")
+    network_field(text, "network") == Some("main")
 }
 /// The network described by `dir/network.txt`; `local` selects the test chain, and only
 /// in test builds.
@@ -308,16 +319,22 @@ pub fn load_params(dir: &Path, local: bool) -> Result<Params> {
     let text = std::fs::read_to_string(dir.join("network.txt"))
         .map_err(|_| fail("no network.txt here; run network first or copy one"))?;
     let field = |name: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
-            .ok_or_else(|| fail(format!("network.txt lacks {name}")))
+        network_field(&text, name).ok_or_else(|| fail(format!("network.txt lacks {name}")))
+    };
+    let main = match field("network")? {
+        "main" => true,
+        "test" => false,
+        other => {
+            return Err(fail(format!(
+                "network.txt names the network {other}, which is neither main nor test"
+            )));
+        }
     };
     let owners = [
         unhex(field("founder")?)?,
         unhex(field("cofounder1")?)?,
         unhex(field("cofounder2")?)?,
     ];
-    let main = names_main(&text);
     let mut p = match (local, main) {
         // Reaches a steady two-second pace within about a hundred blocks.
         #[cfg(feature = "local-test")]
@@ -329,7 +346,7 @@ pub fn load_params(dir: &Path, local: bool) -> Result<Params> {
         (_, true) => Params::mainnet(owners),
         _ => Params::testnet(owners),
     };
-    p.genesis_time = field("genesis_time")?.trim().parse().map_err(fail)?;
+    p.genesis_time = field("genesis_time")?.parse().map_err(fail)?;
     Ok(p)
 }
 
@@ -372,8 +389,12 @@ fn init_options(rest: &[&str]) -> Result<Init> {
                 addresses = it
                     .next()
                     .and_then(|n| n.parse().ok())
-                    .filter(|n| (1..=1000).contains(n))
-                    .ok_or_else(|| fail("--addresses needs a number from 1 to 1000"))?;
+                    .filter(|n| (1..=MAX_ADDRESSES).contains(n))
+                    .ok_or_else(|| {
+                        fail(format!(
+                            "--addresses needs a number from 1 to {MAX_ADDRESSES}"
+                        ))
+                    })?;
             }
             "--exchange" => kind = Kind::Exchange,
             _ => return Err(fail(format!("unknown option {a}"))),
@@ -395,8 +416,12 @@ fn watch(dir: &Path, out: &Path) -> Result<()> {
     std::fs::create_dir_all(out)?;
     write_new(&out.join(WALLET), &sealed)?;
     write_new(&out.join("address.txt"), address.to_string().as_bytes())?;
-    if let Ok(network) = std::fs::read(dir.join("network.txt")) {
-        write_new(&out.join("network.txt"), &network)?;
+    for file in ["network.txt", ADDRESSES] {
+        match std::fs::read(dir.join(file)) {
+            Ok(bytes) => write_new(&out.join(file), &bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(fail(format!("{file}: {e}"))),
+        }
     }
     println!("Watch-only wallet in {}.", out.display());
     println!("Run the online node from it: it sees every payment to this wallet and plans");
@@ -422,9 +447,12 @@ fn sign(dir: &Path, request: &Path, out: &Path, code: Option<&str>) -> Result<()
             ))
         })?;
     let w = Wallet::new(load_secrets(dir)?, &p).map_err(|e| fail(format!("{e}")))?;
-    let to = w
-        .recipients(&r)
-        .map_err(|_| fail("refused: the request does not pay its change back to this wallet"))?;
+    let to = w.recipients(&r).map_err(|e| match e {
+        wallet_keys::Error::Address => {
+            fail("refused: the request does not pay its change back to this wallet")
+        }
+        e => fail(format!("refused: {e}")),
+    })?;
     let shown = w.secrets.sign_code(&bytes);
     let Some(code) = code else {
         println!("Payment to sign: nothing has been signed.");
@@ -722,7 +750,8 @@ fn options(args: &[String], host: Option<&dyn Host>) -> Result<Options> {
 /// cannot keep a newcomer from the real network.
 fn seeds(dir: &Path) -> Result<Vec<PeerAddr>> {
     let text = std::fs::read_to_string(dir.join("network.txt"))?;
-    let lines = text.lines().filter_map(|l| l.strip_prefix("seed="));
+    let lines = text.lines().map(str::trim);
+    let lines = lines.filter_map(|l| l.strip_prefix("seed="));
     lines
         .map(|s| {
             s.parse()
@@ -742,7 +771,7 @@ fn manifest(dir: &Path, chain: &Hash) -> Result<Option<Manifest>> {
     let network = std::fs::read_to_string(dir.join("network.txt"))?;
     let keys: Vec<Hash> = network
         .lines()
-        .filter_map(|l| l.strip_prefix("manifest_key="))
+        .filter_map(|l| l.trim().strip_prefix("manifest_key="))
         .map(unhex)
         .collect::<Result<_>>()?;
     match Manifest::accept(&text, chain, &keys, crate::registry::now()) {
@@ -759,8 +788,8 @@ fn manifest(dir: &Path, chain: &Hash) -> Result<Option<Manifest>> {
 /// Optional `min_work=HEX`: chain work the network had when this file was made.
 fn min_work(dir: &Path) -> Result<num_bigint::BigUint> {
     let text = std::fs::read_to_string(dir.join("network.txt"))?;
-    match text.lines().find_map(|l| l.strip_prefix("min_work=")) {
-        Some(h) => num_bigint::BigUint::parse_bytes(h.trim().as_bytes(), 16)
+    match network_field(&text, "min_work") {
+        Some(h) => num_bigint::BigUint::parse_bytes(h.as_bytes(), 16)
             .ok_or_else(|| fail("network.txt has an invalid min_work")),
         None => Ok(num_bigint::BigUint::ZERO),
     }
@@ -851,14 +880,15 @@ async fn open_wallet(dir: &Path, ledger: &Handle, secrets: Secrets) -> Result<Ha
             .trim()
             .parse()
             .map_err(|_| fail("damaged addresses.txt"))?,
-        Err(_) => 1,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1,
+        Err(e) => return Err(fail(format!("{ADDRESSES}: {e}"))),
     };
     if count > 1 {
-        ledger
+        let used = ledger
             .call(move |l| l.use_addresses(count, true))
             .await?
             .map_err(|e| fail(format!("wallet: {e:?}")))?;
-        console::row("Receiving", &format!("on {count} addresses"));
+        console::row("Receiving", &format!("on {used} addresses"));
     }
     if let Some(key) = ledger.call(|l| l.record_key()).await? {
         for record in book::sending(dir, &key) {
@@ -1035,28 +1065,36 @@ async fn resend(
     if let Some(tx) = due.filter(|_| synced && node.connections() > 0)
         && let Ok(id) = node.submit(tx).await?
         && let Some(record) = ledger.call(move |l| l.went_out(&id)).await?
+        && let Err(e) = book::keep_sending(dir, &key, &id, &record)
     {
-        let _ = book::keep_sending(dir, &key, &id, &record);
+        eprintln!("the record of payment {} was not saved: {e}", hex(&id));
     }
     Ok(())
 }
-/// Follows a payment that was just sent, or that waits for room when `sent` is false.
+/// Follows a payment that was just sent, or that waits for room when `sent` is false. The
+/// payment is out already, so a record that cannot be kept is told, not a failure.
 async fn follow(
     dir: &Path,
     ledger: &Handle,
     tx: Tx,
     to: Option<Vec<(Address, u64)>>,
     sent: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let made = ledger.call(move |l| {
         let id = tx.id(l.chain.chain_id());
         (l.record_key(), id, l.follow(tx, to, sent))
     });
-    // The payment is out already, so a full disk is no reason to report it as failed.
-    if let (Some(key), id, record) = made.await? {
-        let _ = book::keep_sending(dir, &key, &id, &record);
-    }
-    Ok(())
+    let (Some(key), id, record) = made.await? else {
+        return Ok(None);
+    };
+    let kept = book::keep_sending(dir, &key, &id, &record);
+    Ok(kept.err().map(|e| {
+        format!(
+            "the record of this payment could not be saved in {}: {e}. If the node stops before \
+             a block has the payment, it does not send it again",
+            dir.display()
+        )
+    }))
 }
 
 /// Hashes a block of this target takes on average.
@@ -1072,14 +1110,13 @@ async fn explorer(ledger: &Handle, node: &Node) -> Result<String> {
             let c = &l.chain;
             let (height, tip) = (c.height(), c.tip());
             let first = height.saturating_sub(99).max(1);
-            let mut lanes = [(0u32, None); frith_core::params::LANES];
+            let mut lanes = [0u32; frith_core::params::LANES];
             let mut txs = 0;
             for h in first..=height {
                 let Some(id) = c.at(h) else { continue };
                 let Some(header) = c.header(&id) else { continue };
-                if let Some(lane) = lanes.get_mut(usize::from(header.lane)) {
-                    lane.0 += 1;
-                    lane.1 = Some(header.target);
+                if let Some(blocks) = lanes.get_mut(usize::from(header.lane)) {
+                    *blocks += 1;
                 }
                 txs += c.block(&id).ok().flatten().map_or(0, |b| b.txs.len());
             }
@@ -1097,11 +1134,11 @@ async fn explorer(ledger: &Handle, node: &Node) -> Result<String> {
                 coins(c.state.issued()),
                 height + 1 - first,
             );
-            for (lane, (blocks, target)) in lanes.iter().enumerate() {
-                let hashes = target.as_ref().map_or("-".into(), expected);
+            for (lane, (blocks, next)) in lanes.iter().zip(c.next_targets()).enumerate() {
                 text += &format!(
-                    "lane {lane} {}: {blocks} blocks, expected hashes per block {hashes}\n",
-                    names.get(lane).unwrap_or(&"?")
+                    "lane {lane} {}: {blocks} blocks, expected hashes per block {}\n",
+                    names.get(lane).unwrap_or(&"?"),
+                    expected(&next)
                 );
             }
             text += &format!("waiting public transactions {}\n", l.public_ids().len());
@@ -1282,7 +1319,7 @@ fn required(line: &str) -> Role {
     match words.next() {
         Some(
             "pay" | "pay-many" | "faster" | "confirm" | "join" | "request" | "submit" | "release"
-            | "publish" | "address" | "origin",
+            | "signed" | "publish" | "address" | "origin",
         ) => Role::Wallet,
         Some(
             "status" | "pools" | "explorer" | "received" | "sent" | "sending" | "validate"
@@ -1292,24 +1329,44 @@ fn required(line: &str) -> Role {
     }
 }
 /// Commands with a JSON form, for an exchange's own systems on the same computer.
-const JSON_COMMANDS: [&str; 22] = [
+const JSON_COMMANDS: [&str; 23] = [
     "release", "status", "pools", "received", "sent", "sending", "validate", "block", "pay",
-    "pay-many", "faster", "confirm", "join", "account", "mempool", "request", "submit", "publish",
-    "address", "origin", "work", "mined",
+    "pay-many", "faster", "confirm", "join", "account", "mempool", "request", "signed", "submit",
+    "publish", "address", "origin", "work", "mined",
 ];
 /// Optional `control-wallet.limit`: `COINS HOURS`, the most the wallet control key may pay
 /// out in any such span, fees included. Payments count when they are prepared.
 const WALLET_LIMIT: &str = "control-wallet.limit";
+/// What counts towards the limit, as lines of `TIME AMOUNT`, so a restart does not forget it.
+const WALLET_SPENT: &str = "control-wallet.spent";
 struct Limit {
     most: u64,
-    span: Duration,
-    spent: std::collections::VecDeque<(std::time::Instant, u64)>,
+    /// In seconds.
+    span: u64,
+    spent: VecDeque<(u64, u64)>,
+    file: PathBuf,
 }
 impl Limit {
     fn read(dir: &Path) -> Result<Option<Self>> {
-        let Ok(text) = std::fs::read_to_string(dir.join(WALLET_LIMIT)) else {
+        let read = |name: &str| match std::fs::read_to_string(dir.join(name)) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fail(format!("{name} cannot be read: {e}"))),
+        };
+        let Some(text) = read(WALLET_LIMIT)? else {
             return Ok(None);
         };
+        let entry = |l: &str| {
+            let (at, cost) = l.split_once(' ')?;
+            Some((at.parse().ok()?, cost.parse().ok()?))
+        };
+        let spent = read(WALLET_SPENT)?.unwrap_or_default();
+        let spent = spent.lines().map(entry).collect::<Option<_>>();
+        let spent = spent.ok_or_else(|| {
+            fail(format!(
+                "{WALLET_SPENT} is damaged; without it the limit counts from zero"
+            ))
+        })?;
         let bad = || fail(format!("{WALLET_LIMIT} holds COINS HOURS, such as 50 24"));
         let [coins, hours] = text.split_whitespace().collect::<Vec<_>>()[..] else {
             return Err(bad());
@@ -1318,8 +1375,9 @@ impl Limit {
         let span = hours.and_then(|h| h.checked_mul(3600)).ok_or_else(bad)?;
         Ok(Some(Self {
             most: amount(coins).map_err(|_| bad())?,
-            span: Duration::from_secs(span),
-            spent: Default::default(),
+            span,
+            spent,
+            file: dir.join(WALLET_SPENT),
         }))
     }
     /// What `line` would pay out, with the network's fees where it names none.
@@ -1345,20 +1403,23 @@ impl Limit {
         Ok(paid.saturating_add(fee))
     }
     fn take(&mut self, cost: u64) -> Result<()> {
-        let now = std::time::Instant::now();
+        let now = now();
         self.spent
-            .retain(|(at, _)| now.duration_since(*at) < self.span);
-        let used: u64 = self.spent.iter().map(|s| s.1).sum();
+            .retain(|(at, _)| at.saturating_add(self.span) > now);
+        let used = self.spent.iter().fold(0u64, |s, e| s.saturating_add(e.1));
         if used.saturating_add(cost) > self.most {
             return Err(fail(format!(
                 "over this control key's limit: {} of {} already paid in the last {} hours",
                 coins(used),
                 coins(self.most),
-                self.span.as_secs() / 3600
+                self.span / 3600
             )));
         }
         if cost > 0 {
             self.spent.push_back((now, cost));
+            let lines = self.spent.iter().map(|(at, v)| format!("{at} {v}\n"));
+            replace(&self.file, lines.collect::<String>().as_bytes())
+                .map_err(|e| fail(format!("{WALLET_SPENT} cannot be written: {e}")))?;
         }
         Ok(())
     }
@@ -2285,7 +2346,16 @@ async fn command(
                     };
                     let id = id.ok_or_else(|| fail("no such block on the best chain"))?;
                     let b = c.block(&id).map_err(|e| fail(format!("{e:?}")))?;
-                    let b = b.ok_or_else(|| fail("block not stored"))?;
+                    // The first block is all header, and nobody sends or stores it.
+                    let first = || c.header(&id).filter(|h| h.height == 0).cloned();
+                    let first = || {
+                        first().map(|header| Block {
+                            header,
+                            payouts: vec![],
+                            txs: vec![],
+                        })
+                    };
+                    let b = b.or_else(first).ok_or_else(|| fail("block not stored"))?;
                     let h = &b.header;
                     let paid: u64 = b.payouts.iter().map(|(_, v)| v).sum();
                     if json {
@@ -2394,7 +2464,7 @@ async fn command(
             let (value, fee) = (amount(value)?, costs.fee);
             let groups = ledger.call(move |l| l.apart(value, fee)).await?.map_err(wallet)?;
             let (all, until) = (groups.len(), Instant::now() + JOIN_TIME);
-            let mut sent = vec![];
+            let (mut sent, mut unsaved) = (vec![], None);
             for notes in groups.into_iter().take(JOINS) {
                 if Instant::now() > until {
                     break;
@@ -2405,10 +2475,11 @@ async fn command(
                     Err(e) => Err(e),
                 };
                 match handed {
-                    Ok((id, taken)) => {
-                        sent.push(id);
+                    Ok(h) => {
+                        sent.push(h.id);
+                        unsaved = unsaved.or(h.unsaved);
                         // A full network is no place for more of them.
-                        if !taken {
+                        if !h.sent {
                             break;
                         }
                     }
@@ -2416,13 +2487,19 @@ async fn command(
                     Err(_) => break,
                 }
             }
+            let height = ledger.call(|l| l.chain.height()).await?;
             return Ok(match (json, sent.len()) {
-                (true, n) => json!({ "sent": sent, "fee": fee, "left": all - n }).to_string(),
+                (true, n) => json!({
+                    "sent": sent, "fee": fee, "left": all - n, "height": height,
+                    "warning": unsaved,
+                })
+                .to_string(),
                 (_, 0) => "nothing to join: one payment can spend that already".into(),
                 (_, n) => format!(
                     "{n} payment(s) to this wallet, each at a fee of {}; once a block has them, \
-                     pay, or join again",
-                    coins(fee)
+                     pay, or join again{}",
+                    coins(fee),
+                    unsaved.map_or(String::new(), |w| format!("\nWARNING {w}"))
                 ),
             });
         }
@@ -2443,6 +2520,21 @@ async fn command(
                 }
             };
             return Ok(request_json(&made.map_err(wallet)?).to_string());
+        }
+        ["signed", request, data] => {
+            let request: wallet_keys::Request =
+                decode(&unhex_bytes(request)?).ok_or_else(|| fail("not a payment request"))?;
+            let tx: Tx = decode(&unhex_bytes(data)?)
+                .ok_or_else(|| fail("not a transaction made by frith-sdk sign"))?;
+            let id = ledger.call(move |l| {
+                l.is_signed(&request, &tx)
+                    .map(|()| tx.id(l.chain.chain_id()))
+            });
+            let id = hex(&id.await?.map_err(fail)?);
+            return Ok(match json {
+                true => json!({ "id": id }).to_string(),
+                false => format!("{id} is that payment, signed"),
+            });
         }
         ["submit", data] => Ok(decode::<Tx>(&unhex_bytes(data)?)
             .ok_or_else(|| fail("not a transaction made by frith-sdk sign"))?),
@@ -2486,15 +2578,23 @@ fn recipients(words: &[&str]) -> Result<Vec<(Address, u64)>> {
     };
     list.chunks(2).map(pay).collect()
 }
+/// A payment given to the network.
+struct Handed {
+    id: String,
+    /// False while it waits here for room.
+    sent: bool,
+    /// Why a restart would forget it, if its record could not be kept.
+    unsaved: Option<String>,
+}
 /// Gives a signed payment to the network and follows it. When the network is full it waits
-/// here, and goes out by itself once there is room. Returns its id and whether it went out.
+/// here, and goes out by itself once there is room.
 async fn hand_over(
     dir: &Path,
     ledger: &Handle,
     online: &Online,
     tx: Tx,
     to: Option<Vec<(Address, u64)>>,
-) -> Result<(String, bool)> {
+) -> Result<Handed> {
     let id = {
         let chain = ledger.call(|l| *l.chain.chain_id()).await?;
         hex(&tx.id(&chain))
@@ -2507,14 +2607,22 @@ async fn hand_over(
         }
         Err(Rejected::Invalid(e)) => return Err(fail(format!("{e:?}"))),
     };
-    follow(dir, ledger, tx, to, sent).await?;
-    Ok((id, sent))
+    let unsaved = follow(dir, ledger, tx, to, sent).await?;
+    Ok(Handed { id, sent, unsaved })
 }
-fn handed_over((id, sent): (String, bool), json: bool) -> String {
-    match (json, sent) {
-        (true, _) => json!({ "sent": [id], "waits_for_room": !sent }).to_string(),
+fn handed_over(h: Handed, json: bool) -> String {
+    let Handed { id, sent, unsaved } = h;
+    let line = match (json, sent) {
+        (true, _) => {
+            return json!({ "sent": [id], "waits_for_room": !sent, "warning": unsaved })
+                .to_string();
+        }
         (_, true) => format!("sent {id}"),
         _ => format!("the network is full: {id} waits here and goes out when there is room"),
+    };
+    match unsaved {
+        Some(w) => format!("{line}\nWARNING {w}"),
+        None => line,
     }
 }
 /// How long a miner that already works on the tip waits for a new one before it is given
@@ -2599,7 +2707,7 @@ fn pool_json(status: Status, l: &crate::registry::Listing, at: u64) -> Value {
     let terms = |t: &mining::Terms| {
         json!({
             "fee_ppm": t.fee_ppm, "scheme": format!("{:?}", t.scheme), "window": t.window,
-            "operator": hex(&t.operator),
+            "operator": hex(&t.operator), "ease": t.ease,
         })
     };
     let next = l.policy.next.as_ref().filter(|c| c.from > at);
@@ -3213,22 +3321,34 @@ mod tests {
 
     #[test]
     fn a_limited_wallet_key_pays_up_to_its_limit() {
-        let mut l = Limit {
-            most: 10 * COIN,
-            span: Duration::from_secs(3600),
-            spent: Default::default(),
-        };
+        let dir = std::env::temp_dir().join(format!("frith-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Limit::read(&dir).unwrap().is_none());
+        // As some Windows programs write text: a limit that cannot be read is not no limit.
+        let wide = "\u{feff}10 1".encode_utf16().flat_map(u16::to_le_bytes);
+        let file = dir.join(WALLET_LIMIT);
+        std::fs::write(&file, wide.collect::<Vec<u8>>()).unwrap();
+        assert!(Limit::read(&dir).is_err());
+        std::fs::write(&file, "10 1").unwrap();
+        let mut l = Limit::read(&dir).unwrap().unwrap();
         let free = Fees::default();
         let mut pay = |line: &str| Limit::cost(line, &free).and_then(|c| l.take(c));
         pay("pay ADDRESS 4").unwrap();
         pay("pay-many A 2.5 B 3.5").unwrap();
         assert!(pay("pay ADDRESS 0.00000001").is_err());
         pay("status").unwrap();
-        l.spent.front_mut().unwrap().0 -= Duration::from_secs(3601);
+        let mut l = Limit::read(&dir).unwrap().unwrap();
+        assert!(l.take(1).is_err(), "a restart forgets nothing");
+        std::fs::write(dir.join(WALLET_SPENT), "1 x\n").unwrap();
+        assert!(Limit::read(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        l.spent.front_mut().unwrap().0 -= 3601;
         assert!(
             l.take(4 * COIN).is_ok(),
             "spent outside the span no longer counts"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
         // Fees count too, or a thief could burn the balance in tiny payments.
         let fees = Fees {
             fee: 7,
@@ -3614,6 +3734,30 @@ mod tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir_all(&root).unwrap();
     }
+    /// Spaces around a line change nothing, and a network this program does not know is
+    /// refused instead of taken for the test network.
+    #[test]
+    fn the_network_file_is_read_exactly() {
+        let dir = std::env::temp_dir().join(format!("frith-named-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let owner = hex(&[7; 48]);
+        let named = |line: &str| {
+            let text = format!(
+                "{line}\n founder={owner} \ncofounder1={owner}\ncofounder2={owner}\ngenesis_time=1\n"
+            );
+            std::fs::write(dir.join("network.txt"), &text).unwrap();
+            let name = load_params(&dir, false).ok().map(|p| p.is_main());
+            assert_eq!(names_main(&text), name == Some(true), "{line}");
+            name
+        };
+        assert_eq!(named(" network=main"), Some(true));
+        assert_eq!(named("network= main\t"), Some(true));
+        assert_eq!(named("network=test"), Some(false));
+        for unknown in ["network=Main", "network=", "main", "\u{feff}network=main"] {
+            assert_eq!(named(unknown), None, "{unknown}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     /// A killed node leaves its control file; asking it says that no node runs.
     #[tokio::test]
     async fn a_killed_node_is_reported_as_not_running() {
@@ -3672,6 +3816,7 @@ mod tests {
             "join",
             "request",
             "submit",
+            "signed",
             "release",
             "publish",
             "address",
@@ -3714,7 +3859,7 @@ mod tests {
         };
         let (held, online) = (Holding::default(), Online::new());
         for _ in 0..4_000 {
-            let mut line = vec![words[pick(27)]];
+            let mut line = vec![words[pick(28)]];
             line.extend((0..pick(5)).map(|_| words[pick(words.len())]));
             let line = line.join(" ");
             let _ = Limit::cost(&line, &Fees::default());

@@ -435,8 +435,8 @@ fn refuse(reason: &'static str) -> Error {
     Error::new(ErrorKind::InvalidData, reason)
 }
 
-/// Splits a reward by share weight. Rounding remainders go to the largest miner, so the
-/// operator never receives more than its stated fee.
+/// Splits a reward by share weight. What rounding leaves over, less than one unit for each
+/// owner, goes to the largest payout, the last among equals.
 pub fn split(terms: &Terms, weights: &[(Hash, u128)], reward: u64) -> Vec<(Hash, u64)> {
     let total: u128 = weights.iter().map(|(_, w)| w).sum();
     let fee = terms.fee(reward);
@@ -452,6 +452,20 @@ pub fn split(terms: &Terms, weights: &[(Hash, u128)], reward: u64) -> Vec<(Hash,
     out.push((terms.operator, fee));
     out.retain(|(_, v)| *v > 0);
     out
+}
+/// What a block weighs in shares: small enough that a full window fits 64 bits.
+const BLOCK_WEIGHT: u64 = 1 << 43;
+/// The weight of one accepted share of `job` in the window: its chance to be a block. A lane
+/// whose hashes are cheap needs more of them for a share, so counting hashes would pay the
+/// lanes unevenly.
+pub fn share_weight(job: &Job) -> u128 {
+    share_part(BLOCK_WEIGHT, &job.header.target, &job.share)
+        .max(1)
+        .into()
+}
+/// [`share_weight`] of a share `ease` doublings easier than its block.
+pub fn weight_at(ease: u32) -> u128 {
+    (BLOCK_WEIGHT >> ease.min(43)).into()
 }
 /// PPS+ earnings for one accepted share of `job`, after the fee.
 pub fn pps_credit(terms: &Terms, subsidy: u64, job: &Job) -> u64 {
@@ -541,7 +555,7 @@ pub fn check_job(
             }
         }
         Scheme::Pplns => {
-            if split(terms, &job.weights, reward) != job.payouts {
+            if reward < subsidy || split(terms, &job.weights, reward) != job.payouts {
                 return Err("payouts do not follow the terms");
             }
             if earned && !job.weights.iter().any(|(o, _)| o == me) {
@@ -549,6 +563,9 @@ pub fn check_job(
             }
         }
         Scheme::PpsPlus => {
+            if subsidy > 0 && share_part(subsidy, &job.header.target, &job.share) == 0 {
+                return Err("a share is too easy to earn anything");
+            }
             if reward < subsidy
                 || split_pps(terms, &job.owed, &job.weights, subsidy, reward) != job.payouts
             {
@@ -1132,6 +1149,10 @@ fn grind_card(
             }
         };
         rest(worked.elapsed());
+        if hits.len() == frith_gpu::MAX_HITS {
+            let text = "shares are so easy now that a graphics card finds more than it can report";
+            notify(notices, text.into());
+        }
         HASHES[usize::from(CARD_LANE)].fetch_add(CARD_STEP.into(), Relaxed);
         counter += u64::from(CARD_STEP);
         for nonce in hits {
@@ -1249,6 +1270,14 @@ mod tests {
             1,
             "one notice, not one per result"
         );
+    }
+    /// The sizes the pool guide states.
+    #[test]
+    fn a_full_message_of_shares_takes_four_steps() {
+        let shares = |n| encode(&Message::Shares(vec![(u64::MAX, u64::MAX); n]));
+        assert_eq!(shares(MAX_SHARES).len(), 1_282);
+        assert_eq!(beat_size(&shares(MAX_SHARES)), 1_600);
+        assert_eq!((beat_size(&shares(0)), beat_size(&shares(19))), (400, 400));
     }
     #[test]
     fn work_done_with_the_table_is_checked_without_it() {

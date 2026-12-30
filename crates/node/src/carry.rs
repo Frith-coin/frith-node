@@ -114,17 +114,21 @@ impl Reader {
     }
 }
 fn read_record(file: &mut impl Read, limit: usize) -> Result<Option<Vec<u8>>> {
-    let mut len = [0; 4];
-    match file.read_exact(&mut len) {
-        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-        other => other?,
+    let mut len = vec![];
+    file.by_ref().take(4).read_to_end(&mut len)?;
+    if len.is_empty() {
+        return Ok(None);
     }
-    let len = u32::from_le_bytes(len) as usize;
+    let short = || invalid("file is cut short");
+    let len = u32::from_le_bytes(len.try_into().map_err(|_| short())?) as usize;
     if len > limit {
         return Err(invalid("record too large"));
     }
     let mut bytes = vec![0; len];
-    file.read_exact(&mut bytes)?;
+    file.read_exact(&mut bytes).map_err(|e| match e.kind() {
+        ErrorKind::UnexpectedEof => short(),
+        _ => e,
+    })?;
     Ok(Some(bytes))
 }
 
@@ -153,6 +157,14 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains("first") && !text.contains("second"));
+        // Cut inside the second block's length or its contents, it is not taken for whole.
+        let second = 4 + b"second".len() + frith_core::crypto::TAG_LEN;
+        for left in [1, 3, 4, second - 1] {
+            std::fs::write(&path, &bytes[..bytes.len() - second + left]).unwrap();
+            let mut r = Reader::open(&path, &chain, b"carry test only").unwrap();
+            assert_eq!(r.next_block().unwrap().unwrap(), b"first");
+            assert!(r.next_block().is_err(), "{left} bytes of the second record");
+        }
         let mut altered = bytes.clone();
         *altered.last_mut().unwrap() ^= 1;
         std::fs::write(&path, &altered).unwrap();

@@ -199,9 +199,10 @@ async fn insist<T, F: Future<Output = Result<T>>>(call: impl Fn() -> F) -> Resul
         }
     }
 }
-/// Configuration with `lines` as bridges, all served by `lyrebird`.
+/// Configuration with `lines` as bridges, all served by `lyrebird`. Without a usable one
+/// Tor would connect directly, so that is an error.
 fn bridged(mut builder: TorClientConfigBuilder, lines: &[String]) -> Result<TorClientConfig> {
-    let mut kinds: Vec<String> = vec![];
+    let (mut kinds, mut usable): (Vec<String>, _) = (vec![], false);
     for line in lines {
         // One unusable line should not keep the node off Tor.
         let mut words = line.split_whitespace().skip_while(|w| *w == "Bridge");
@@ -220,11 +221,15 @@ fn bridged(mut builder: TorClientConfigBuilder, lines: &[String]) -> Result<TorC
             }
         };
         builder.bridges().bridges().push(bridge);
+        usable = true;
         if let Some(k) = kind
             && !kinds.iter().any(|x| x == k)
         {
             kinds.push(k.into());
         }
+    }
+    if !usable {
+        return Err(other("bridges.txt names no usable bridge"));
     }
     if !kinds.is_empty() {
         let here = std::env::current_exe()?;
@@ -293,11 +298,13 @@ impl Transport {
     /// program. Frith's own post-quantum channel runs inside, so a bridge sees only
     /// disguised Tor traffic.
     pub async fn tor(directory: &Path, bridges: &[String]) -> Result<Self> {
-        Self::tor_within(directory, bridges, DIRECT_WAIT, BRIDGE_WAIT).await
+        let mode = std::env::var("FRITH_TOR").unwrap_or_default();
+        Self::tor_within(directory, bridges, &mode, DIRECT_WAIT, BRIDGE_WAIT).await
     }
     async fn tor_within(
         directory: &Path,
         bridges: &[String],
+        mode: &str,
         direct_wait: Duration,
         bridge_wait: Duration,
     ) -> Result<Self> {
@@ -319,9 +326,13 @@ impl Transport {
             b
         };
         let direct = base().build().map_err(other)?;
-        let bridged = match bridges.is_empty() {
-            true => None,
-            false => Some(bridged(base(), bridges)?),
+        let bridged = match mode {
+            "direct" => None,
+            _ if bridges.is_empty() => None,
+            "bridges" => Some(bridged(base(), bridges)?),
+            _ => bridged(base(), bridges)
+                .map_err(|e| eprintln!("going on without bridges: {e}"))
+                .ok(),
         };
         // When bridges were first needed; kept for a week, so the direct attempt is
         // skipped meanwhile, then retried.
@@ -330,8 +341,7 @@ impl Transport {
         let recent = age
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|a| a < Duration::from_secs(7 * 86_400));
-        let mode = std::env::var("FRITH_TOR").unwrap_or_default();
-        let order = match mode.as_str() {
+        let order = match mode {
             "direct" => vec![(false, LONG_WAIT)],
             "bridges" if bridged.is_some() => vec![(true, LONG_WAIT)],
             "bridges" => return Err(other("FRITH_TOR=bridges needs a bridges.txt")),
@@ -645,9 +655,32 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("frith-bridges-{}", std::process::id()));
         let bridge = format!("192.0.2.1:443 {}", "A".repeat(40));
         let (soon, later) = (Duration::from_millis(50), Duration::from_millis(500));
-        let end = Transport::tor_within(&dir, &[bridge], soon, later).await;
+        let end = Transport::tor_within(&dir, &[bridge], "", soon, later).await;
         let why = end.err().expect("no such bridge").to_string();
         assert!(why.contains("in time"), "{why}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+    /// Asked for bridges only, a node never goes on without them. Otherwise bridges that
+    /// cannot be used are no reason not to try directly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unusable_bridges_are_an_error_only_where_bridges_are_a_must() {
+        let dir = std::env::temp_dir().join(format!("frith-unusable-{}", std::process::id()));
+        let (soon, later) = (Duration::from_millis(50), Duration::from_millis(500));
+        // A transport not known, no bridge line at all, and one whose helper is missing.
+        let id = "A".repeat(40);
+        for (line, why) in [
+            (format!("scramblesuit 192.0.2.1:443 {id}"), "no usable"),
+            ("not a bridge".into(), "no usable"),
+            (format!("obfs4 192.0.2.1:443 {id} iat-mode=0"), "lyrebird"),
+        ] {
+            let lines = [line];
+            let must = Transport::tor_within(&dir, &lines, "bridges", soon, later).await;
+            let end = must.err().expect("no bridge").to_string();
+            assert!(end.contains(why), "{end}");
+            let may = Transport::tor_within(&dir, &lines, "auto", soon, later).await;
+            let end = may.err().expect("no time to connect").to_string();
+            assert!(end.contains("in time"), "{end}");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
     /// `FRITH_BRIDGES` names a file of real bridges; `lyrebird` must be beside the test.
@@ -663,8 +696,8 @@ mod tests {
             .map(String::from)
             .collect();
         let start = std::time::Instant::now();
-        let end =
-            Transport::tor_within(&dir, &lines, Duration::from_secs(1), super::BRIDGE_WAIT).await;
+        let soon = Duration::from_secs(1);
+        let end = Transport::tor_within(&dir, &lines, "", soon, super::BRIDGE_WAIT).await;
         assert!(end.is_ok(), "{:?}", end.err());
         assert!(dir.join("bridged").exists());
         println!("connected through bridges after {:?}", start.elapsed());

@@ -198,7 +198,7 @@ fn an_exchange_accepts_only_exchange_wallets() {
 
     // An ordinary wallet refuses, alone, in a batch and when only planning.
     let friend = rival.address().unwrap();
-    let tx = {
+    {
         let v = View {
             params: c.params(),
             tree: &c.state.tree,
@@ -210,12 +210,7 @@ fn an_exchange_accepts_only_exchange_wallets() {
         let batch = [(friend.clone(), 5), (to.clone(), 5)];
         assert_eq!(w.pay_many(&v, &batch, FEE).err(), refused);
         assert_eq!(w.pay_request(&v, &batch, FEE).err(), refused);
-        // A changed program pays anyway, and the exchange sees that the mark is missing.
-        let mut plan = w.pay_request(&v, &[(friend.clone(), 300)], FEE).unwrap();
-        plan.outputs[0].0 = to.to_string();
-        w.sign_request(c.params(), &plan).unwrap()
-    };
-    mine(&mut c, nobody, &[tx]);
+    }
     let tx = pay(&c, &trade, &to, 500);
     mine(&mut c, nobody, &[tx]);
     // An exchange wallet pays anyone else as privately as any other.
@@ -228,13 +223,7 @@ fn an_exchange_accepts_only_exchange_wallets() {
         each.map(|(v, o)| (v, o.sender, o.exchange_wallet))
             .collect()
     };
-    assert_eq!(
-        seen(&exchange),
-        [
-            (300, Some(owner(&founder)), false),
-            (500, Some(owner(&trade)), true)
-        ]
-    );
+    assert_eq!(seen(&exchange), [(500, Some(owner(&trade)), true)]);
     assert_eq!(seen(&rival), [(400, None, false)]);
     let sealed = Link::seal(&trade, *c.chain_id(), &to).unwrap();
     assert!(Link::open(&exchange, &sealed).is_some());

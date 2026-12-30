@@ -47,11 +47,13 @@ build() { # folder name
   local dir=$WORK/$1
   mkdir -p "$dir"
   tar -C "$dir" -xf "$WORK/sources.tar"
-  local flags="$LINK" p
+  # Cargo splits these flags at the character 1f, so a folder name may hold spaces.
+  local flags=${LINK// /$'\x1f'} p
   # Windows tools write paths with either slash, so both spellings are replaced.
-  for p in $(spellings "$dir"); do flags+=" --remap-path-prefix=$p=/frith"; done
-  for p in $(spellings "$CARGO_DIR"); do flags+=" --remap-path-prefix=$p=/cargo"; done
-  if ! (cd "$dir" && RUSTFLAGS="$flags" cargo build --release --locked -p "$PROGRAM" \
+  while IFS= read -r p; do flags+=$'\x1f'"--remap-path-prefix=$p=/frith"; done < <(spellings "$dir")
+  while IFS= read -r p; do flags+=$'\x1f'"--remap-path-prefix=$p=/cargo"; done < <(spellings "$CARGO_DIR")
+  flags=${flags#$'\x1f'}
+  if ! (cd "$dir" && CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --release --locked -p "$PROGRAM" \
         --target "$TARGET" >"$WORK/$1.log" 2>&1); then
     tail -20 "$WORK/$1.log"; exit 1
   fi

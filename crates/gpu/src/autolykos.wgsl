@@ -265,7 +265,8 @@ fn mine(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
         }
     }
     let k = atomicAdd(&found[0], 1u);
-    if k < 64u {
+    // MAX_HITS in lib.rs.
+    if k < 1024u {
         atomicStore(&found[1u + k], lo);
     }
 }

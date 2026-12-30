@@ -84,7 +84,7 @@ pub fn finish(elements: impl Iterator<Item = [u8; ELEMENT]>) -> [u8; 32] {
     h256(&[&bytes])
 }
 /// The hit for `msg` (BLAKE2b-256 of the block without its nonce), `nonce` and `height`,
-/// computed without a table. Lower is better; it must be below the target.
+/// computed without a table. Lower is better; it must be at most the target.
 pub fn hit(msg: &[u8; 32], nonce: &[u8; 8], height: u32) -> [u8; 32] {
     let e = element(start(msg, nonce), height);
     finish(

@@ -197,8 +197,8 @@ impl State {
             .payouts
             .iter()
             .try_fold(0u64, |sum, (_, v)| sum.checked_add(*v));
-        if block.payouts.is_empty()
-            || block.payouts.len() > MAX_PAYOUTS
+        // Only a block without reward and fees, possible once rewards have ended, pays nobody.
+        if block.payouts.len() > MAX_PAYOUTS
             || block.payouts.iter().any(|(_, v)| *v == 0)
             || paid.is_none()
             || subsidy.checked_add(fees) != paid
