@@ -13,8 +13,8 @@ const GROUP: u32 = 64;
 /// Elements built per submission, short enough to stay clear of driver timeouts.
 const BUILD_STEP: u32 = 1 << 21;
 const DEBUG_ITEMS: u32 = 1024;
-/// Hits reported per search; more are dropped.
-pub const MAX_HITS: usize = 64;
+/// Hits reported per search; more are dropped. `autolykos.wgsl` holds it too.
+pub const MAX_HITS: usize = 1024;
 
 pub struct Gpu {
     device: wgpu::Device,
@@ -486,6 +486,11 @@ mod tests {
         for n in found {
             assert!(frith_autolykos::hit(&msg, &n.to_be_bytes(), 77) <= target);
         }
+        // One that every nonce meets: as many different ones as there is room for.
+        let mut full = gpu.search(&msg, &[0xff; 32], 5, 0, 1 << 16).unwrap();
+        full.sort_unstable();
+        full.dedup();
+        assert_eq!(full.len(), MAX_HITS);
         let mut worked = Duration::ZERO;
         let mut tries = 0u64;
         while worked.as_secs() < 5 {

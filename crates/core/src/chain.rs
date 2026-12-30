@@ -1,6 +1,6 @@
 //! Block index, most-work selection, reorganization and durable storage.
 use crate::{
-    Hash, decode, encode,
+    Hash, Target, decode, encode,
     params::{LANES, MAX_TXS, Params, VERSION},
     pow::{Hasher, Skew, WorkJob, next_skew, next_target, score, seed_height},
     state::{Invalid, State, Undo},
@@ -366,6 +366,12 @@ impl Chain {
     }
     pub fn header(&self, id: &Hash) -> Option<&Header> {
         self.index.get(id).map(|e| &e.header)
+    }
+    /// The target the next block of each lane has to meet.
+    pub fn next_targets(&self) -> [Target; LANES] {
+        let e = &self.index[&self.tip()];
+        let h = &e.header;
+        std::array::from_fn(|l| next_target(&self.params, h.height, h.time, &e.skew, l as u8))
     }
     /// A stored block. On a light node the transactions of old blocks have no proof or
     /// signature; [`Chain::whole_block`] returns only blocks that can be passed on.
@@ -944,7 +950,9 @@ impl Chain {
             reward += tx.fee;
             block.txs.push(tx.clone());
         }
-        block.payouts = payouts(reward);
+        if reward > 0 {
+            block.payouts = payouts(reward);
+        }
         let undo = self
             .state
             .connect(&self.params, &block, false, &|_| true)

@@ -22,6 +22,8 @@ pub const MIN_DEPTH: u64 = 10;
 pub const NORMAL_WINDOW: u64 = 2_880;
 /// Recent blocks whose work is compared with the usual level.
 const RECENT: u64 = 10;
+/// Blocks whose fees say what a block earns once rewards have ended.
+const FEE_WINDOW: u64 = 100;
 /// A competing branch this long is treated as a possible attack, if it has at least half the
 /// work of the blocks it would replace. Without that, a few headers forked where mining was
 /// easy, which cost almost nothing, would keep every payment from being final.
@@ -166,10 +168,9 @@ pub struct Sending {
     pub time: u64,
     pub progress: Progress,
 }
-/// Whom a payment signed elsewhere pays, until its plan runs out.
-struct Reserved {
-    until: u64,
-    to: std::sync::Arc<Vec<(String, u64)>>,
+/// Whom a payment planned for a signer elsewhere pays: its last output is this wallet's change.
+fn paid(r: &Request) -> &[(String, u64)] {
+    r.outputs.split_last().map_or(&[], |(_, to)| to)
 }
 struct Pooled {
     tx: Tx,
@@ -199,7 +200,10 @@ pub struct Ledger {
     rival: Option<Rival>,
     /// Notes planned into payments signed elsewhere, by nullifier, with the last
     /// height at which they are kept for it.
-    reserved: HashMap<Hash, Reserved>,
+    reserved: HashMap<Hash, u64>,
+    /// Every plan made lately, released or not, since one may still come back signed, with the
+    /// last height at which it is kept.
+    plans: Vec<(Request, u64)>,
     outgoing: HashMap<Hash, Outgoing>,
     /// The wallet as it stood at recent blocks, oldest first, so a reorganization scans
     /// only from the last one still on the best chain.
@@ -242,6 +246,7 @@ impl Handle {
                 events: sender,
                 rival: None,
                 reserved: HashMap::new(),
+                plans: vec![],
                 outgoing: HashMap::new(),
                 marks: vec![],
             };
@@ -670,6 +675,18 @@ impl Ledger {
         };
         Pace { normal, recent }
     }
+    /// The middle of the fees in recent blocks, so a few that pay their own miner do not
+    /// raise it.
+    fn usual_fees(&self) -> f64 {
+        let (c, tip) = (&self.chain, self.chain.height());
+        let fees = |h| {
+            let block = c.block(&c.at(h)?).ok()??;
+            let paid: u64 = block.payouts.iter().map(|(_, v)| v).sum();
+            Some(paid.saturating_sub(c.params().subsidy(h)) as f64)
+        };
+        let recent = tip.saturating_sub(FEE_WINDOW - 1).max(1)..=tip;
+        median(recent.filter_map(fees).collect())
+    }
     /// How final each payment is. Reversing a payment means redoing the work of every
     /// block above it, which costs about what miners earn for that work while mining is
     /// competitive. Each block counts its reward scaled by its work against the usual
@@ -688,6 +705,14 @@ impl Ledger {
             .map(|o| 2.0 * o.note.value as f64)
             .fold(0.0, f64::max);
         let oldest = notes.iter().map(|o| o.height).min().unwrap_or(tip);
+        let fees = match p.subsidy(tip + 1) {
+            0 => self.usual_fees(),
+            _ => 0.0,
+        };
+        let earns = |h| match p.subsidy(h) {
+            0 => fees,
+            reward => reward as f64,
+        };
         // counted[d] is what the d + 1 blocks from the tip down count for.
         let mut counted = vec![];
         let mut total = 0.0;
@@ -701,10 +726,10 @@ impl Ledger {
                     .map_or(0.0, |w| (w / pace.normal).min(1.0)),
                 false => 1.0,
             };
-            total += p.subsidy(h) as f64 * share;
+            total += earns(h) * share;
             counted.push(total);
         }
-        let rate = (p.subsidy(tip + 1) as f64 * pace.recent).max(1.0);
+        let rate = (earns(tip + 1) * pace.recent).max(1.0);
         let rival = self.rival();
         let spent = |n: &Hash| c.state.is_spent(n);
         notes
@@ -773,12 +798,8 @@ impl Ledger {
     /// returns its record; `sent` when the network took it.
     pub fn follow(&mut self, tx: Tx, to: Option<Vec<(Address, u64)>>, sent: bool) -> Vec<u8> {
         let height = self.chain.height();
-        let planned = || {
-            let mut plans = tx.nullifiers.iter().filter_map(|n| self.reserved.get(n));
-            plans.next().map(|r| r.to.to_vec())
-        };
         let o = Outgoing {
-            to: to.map(|t| text(&t)).or_else(planned),
+            to: to.map(|t| text(&t)).or_else(|| self.recipients(&tx)),
             tx,
             time: now(),
             made: height,
@@ -789,6 +810,27 @@ impl Ledger {
         let record = frith_core::encode(&o);
         self.track(o);
         record
+    }
+    /// Whom a payment signed elsewhere pays, by the plan it was made from. Recipients are
+    /// hidden in it, so none if plans that pay others fit it as well.
+    fn recipients(&self, tx: &Tx) -> Option<Vec<(String, u64)>> {
+        let w = self.wallet.as_ref()?;
+        let plans = self.plans.iter().map(|(r, _)| r);
+        let mut fit = plans.filter(|r| w.fits(r, tx)).map(paid);
+        let to = fit.next()?;
+        fit.all(|other| other == to).then(|| to.to_vec())
+    }
+    /// Whether `tx` is the payment planned in `request`, signed elsewhere.
+    pub fn is_signed(&self, request: &Request, tx: &Tx) -> Result<(), &'static str> {
+        let fits = |r: &Request| self.wallet.as_ref().is_some_and(|w| w.fits(r, tx));
+        if !fits(request) {
+            return Err("the signed transaction is not the one planned");
+        }
+        let mut plans = self.plans.iter().map(|(r, _)| r);
+        match plans.any(|r| paid(r) != paid(request) && fits(r)) {
+            true => Err("another plan for the same coins looks alike: plan and sign it again"),
+            false => Ok(()),
+        }
     }
     /// Follows a payment again from its record; false if it is not one.
     pub fn resume(&mut self, record: &[u8]) -> bool {
@@ -901,7 +943,7 @@ impl Ledger {
     fn again(&self, id: &Hash) -> Result<([Hash; 2], Vec<(Address, u64)>, u64), wallet::Error> {
         let fee = self.faster_fee(id)?;
         let o = self.outgoing.get(id).ok_or(wallet::Error::Unknown)?;
-        let to = o.to.as_ref().ok_or(wallet::Error::Unknown)?;
+        let to = o.to.as_ref().ok_or(wallet::Error::Recipients)?;
         let to = to.iter().map(|(a, v)| Ok((a.parse()?, *v)));
         Ok((
             o.tx.nullifiers,
@@ -932,7 +974,7 @@ impl Ledger {
         let wallet = self.wallet.as_ref().ok_or(wallet::Error::KeyMissing)?;
         let used = self.moving_notes();
         let height = self.chain.height();
-        let planned = |n: &Hash| self.reserved.get(n).is_some_and(|r| r.until >= height);
+        let planned = |n: &Hash| self.reserved.get(n).is_some_and(|until| *until >= height);
         let spent = |n: &Hash| self.chain.state.is_spent(n) || used.contains(n) || planned(n);
         f(
             wallet,
@@ -1015,18 +1057,14 @@ impl Ledger {
     }
     fn reserve(&mut self, request: &Request) {
         let height = self.chain.height();
-        self.reserved.retain(|_, r| r.until >= height);
-        // The last output is this wallet's change.
-        let paid = request.outputs.len().saturating_sub(1);
-        let to = std::sync::Arc::new(request.outputs[..paid].to_vec());
+        let until = height + WAIT;
+        self.reserved.retain(|_, until| *until >= height);
+        self.plans.retain(|(_, until)| *until >= height);
         if let Some(w) = &self.wallet {
-            for p in &request.inputs {
-                if let Some(o) = w.notes.iter().find(|o| o.position == p.position) {
-                    let (until, to) = (height + WAIT, to.clone());
-                    self.reserved.insert(o.nullifier, Reserved { until, to });
-                }
-            }
+            let spends = w.nullifiers(request).into_iter().map(|n| (n, until));
+            self.reserved.extend(spends);
         }
+        self.plans.push((request.clone(), until));
     }
     /// The full address published under a short address's directory key.
     pub fn lookup(&self, id: &[u8; 32]) -> Option<Vec<u8>> {
@@ -1087,9 +1125,16 @@ mod tests {
 
     /// A ledger whose wallet can pay, and one payment from it.
     fn ledger() -> (Ledger, Tx) {
+        ledger_of(|p| p)
+    }
+    fn ledger_of(change: impl FnOnce(Params) -> Params) -> (Ledger, Tx) {
         let me = Secrets::generate();
         let other = || Secrets::generate().address().unwrap().owner;
-        let p = Params::test([me.address().unwrap().owner, other(), other()]);
+        let p = change(Params::test([
+            me.address().unwrap().owner,
+            other(),
+            other(),
+        ]));
         let mut l = Ledger {
             chain: Chain::memory(p.clone()).unwrap(),
             pool: HashMap::new(),
@@ -1097,6 +1142,7 @@ mod tests {
             events: broadcast::channel(16).0,
             rival: None,
             reserved: HashMap::new(),
+            plans: vec![],
             outgoing: HashMap::new(),
             marks: vec![],
         };
@@ -1160,6 +1206,29 @@ mod tests {
         }
         l.submit_block(&b).unwrap();
         b
+    }
+    /// Once rewards have ended, blocks count for the fees that blocks usually pay.
+    #[test]
+    fn finality_counts_fees_after_the_last_reward() {
+        let (mut l, _) = ledger_of(|p| Params {
+            halving: 6,
+            eras: 1,
+            ..p
+        });
+        let stranger = Secrets::generate().address().unwrap();
+        mine(&mut l, stranger.owner);
+        mine(&mut l, stranger.owner);
+        assert!(mine(&mut l, stranger.owner).payouts.is_empty());
+        let receipt = |l: &Ledger| l.received(0).remove(0);
+        assert_eq!(l.usual_fees(), 0.0);
+        let without = receipt(&l).advised;
+        assert!(without > receipt(&l).depth && !receipt(&l).secured);
+        for _ in 0..8 {
+            let tx = l.create(&stranger, 500, 1_000).unwrap();
+            mine_with(&mut l, stranger.owner, &[tx]);
+        }
+        assert_eq!(l.usual_fees(), 1_000.0);
+        assert!(receipt(&l).advised < without / 500);
     }
     /// After a reorganization the wallet goes on from its last mark, and knows exactly what
     /// a scan from the first block would.
@@ -1345,6 +1414,33 @@ mod tests {
         let faster = l.submit_tx(second.clone(), true).unwrap();
         l.follow(second, None, true);
         assert!(!l.has_tx(&id) && l.followed() == [faster]);
+    }
+    /// Two plans can spend the same coins at one fee and pay different people the same.
+    /// What comes back signed does not show which of them it is, so nobody is named.
+    #[test]
+    fn a_signed_payment_names_nobody_when_two_plans_fit_it() {
+        let (mut l, _) = ledger();
+        let someone = |amount| vec![(Secrets::generate().address().unwrap(), amount)];
+        let (one, other) = (someone(500), someone(500));
+        let plan = l.plan(&one, 10).unwrap();
+        let w = l.wallet.as_ref().unwrap();
+        let tx = w.sign_request(l.chain.params(), &plan).unwrap();
+        assert_eq!(l.is_signed(&plan, &tx), Ok(()));
+        assert_eq!(l.recipients(&tx), Some(text(&one)));
+        // A released plan can still come back signed. One that returns more is told apart.
+        l.release();
+        let less = l.plan(&someone(400), 10).unwrap();
+        assert!(l.is_signed(&less, &tx).is_err());
+        assert_eq!(l.recipients(&tx), Some(text(&one)));
+        l.release();
+        l.plan(&other, 10).unwrap();
+        assert_eq!(l.recipients(&tx), None);
+        assert!(l.is_signed(&plan, &tx).is_err());
+        let id = l.submit_tx(tx.clone(), true).unwrap();
+        l.follow(tx, None, true);
+        assert_eq!(l.sending()[0].amount, None);
+        let again = l.plan_faster(&id).err();
+        assert_eq!(again, Some(wallet::Error::Recipients));
     }
     /// A payment that no block takes is dropped, which frees its notes; so does a plan that
     /// nobody signs. Both outlast the same number of blocks.

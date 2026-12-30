@@ -1,6 +1,8 @@
 //! What `frith-miner` runs: mining for a pool, or through the owner's own running node.
 use crate::{
-    cli::{ask, bridges, fail, hash_rate, load_params, percent, scheme, unhex, unhex_bytes},
+    cli::{
+        ask, bridges, fail, hash_rate, load_params, percent, replace, scheme, unhex, unhex_bytes,
+    },
     console::{self, Tone, lane_name},
     mining::{self, Card, HASHES, Job, Memory, Worker, WorkerStats},
     transport::{PeerAddr, Transport},
@@ -80,9 +82,9 @@ pub async fn for_pool(setup: Setup, pool: &str, max_fee_ppm: u32, accept: bool) 
     };
     // The pool's terms as last accepted, so a change is noticed across restarts.
     let terms_file = dir.join(format!("pool-terms-{}.bin", &hex(&id)[..16]));
-    let saved: Option<mining::Terms> = std::fs::read(&terms_file).ok().and_then(|b| decode(&b));
+    let saved = accepted_terms(&terms_file, accept)?;
     let stats = WorkerStats::default();
-    if let (Some(t), false) = (&saved, accept) {
+    if let Some(t) = &saved {
         console::say(&format!(
             "Accepted terms: fee {}, {}; a change of payout scheme or fee recipient stops mining",
             percent(t.fee_ppm),
@@ -119,10 +121,7 @@ pub async fn for_pool(setup: Setup, pool: &str, max_fee_ppm: u32, accept: bool) 
             .map(|s| s.to_string())
             .collect();
         lines.extend(list.iter().map(|s| s.to_string()));
-        let tmp = dir.join("pool-servers.tmp");
-        let saved = std::fs::write(&tmp, lines.join("\n") + "\n")
-            .and_then(|()| std::fs::rename(&tmp, &file));
-        if let Err(e) = saved {
+        if let Err(e) = replace(&file, (lines.join("\n") + "\n").as_bytes()) {
             eprintln!("could not save the pool's servers: {e}");
         }
     };
@@ -140,34 +139,53 @@ pub async fn for_pool(setup: Setup, pool: &str, max_fee_ppm: u32, accept: bool) 
     Err(end)
 }
 
-/// Reports and keeps the terms this miner has accepted, and passes on notices.
+/// The terms in `file` that this miner is held to: none for a pool new to it, or when its
+/// owner accepts whatever the pool has now.
+fn accepted_terms(file: &Path, accept: bool) -> Result<Option<mining::Terms>> {
+    match std::fs::read(file) {
+        _ if accept => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        read => match read.ok().and_then(|b| decode(&b)) {
+            Some(terms) => Ok(Some(terms)),
+            None => Err(fail(format!(
+                "{} cannot be read, so a change of the pool's terms could not be noticed; \
+                 start once with --accept-terms to accept the terms it has now",
+                file.display()
+            ))),
+        },
+    }
+}
+/// Reports the terms this miner has accepted, and keeps them.
 async fn show_terms(
     stats: WorkerStats,
     mut kept: Option<mining::Terms>,
     file: PathBuf,
     max_ppm: u32,
 ) {
+    let (mut told, mut failed) = (kept.is_some(), false);
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let now = stats.terms.lock().expect("terms").clone();
-        if now == kept {
+        let Some(t) = now.filter(|t| kept.as_ref() != Some(t)) else {
             continue;
+        };
+        if !std::mem::replace(&mut told, true) {
+            console::say(&format!(
+                "{} fee {}, {}, maximum accepted {}",
+                console::strong(Tone::Lichen, "Joined:"),
+                percent(t.fee_ppm),
+                scheme(t.scheme),
+                percent(max_ppm)
+            ));
         }
-        if let Some(t) = &now {
-            if kept.is_none() {
-                console::say(&format!(
-                    "{} fee {}, {}, maximum accepted {}",
-                    console::strong(Tone::Lichen, "Joined:"),
-                    percent(t.fee_ppm),
-                    scheme(t.scheme),
-                    percent(max_ppm)
-                ));
-            }
-            if let Err(e) = std::fs::write(&file, encode(t)) {
-                eprintln!("could not save the pool's terms: {e}");
+        match replace(&file, &encode(&t)) {
+            Ok(()) => (kept, failed) = (Some(t), false),
+            Err(e) => {
+                if !std::mem::replace(&mut failed, true) {
+                    eprintln!("could not save the pool's terms, trying again: {e}");
+                }
             }
         }
-        kept = now;
     }
 }
 
@@ -394,6 +412,26 @@ mod tests {
         let r = rates(&[0, 5, 0], &[20_000, 5, 8_000_000], 10.0);
         assert_eq!(r, "RandomX 2.00 kH/s  Autolykos 800.00 kH/s");
         assert_eq!(rates(&[1; LANES], &[1; LANES], 10.0), "");
+    }
+    #[test]
+    fn terms_that_cannot_be_read_are_not_taken_for_none() {
+        let file = std::env::temp_dir().join(format!("frith-terms-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(accepted_terms(&file, false).unwrap(), None);
+        let terms = mining::Terms {
+            operator: frith_core::hash("test", &[b"o"]),
+            fee_ppm: 5,
+            window: 9,
+            ease: 6,
+            scheme: mining::Scheme::Solo,
+        };
+        replace(&file, &encode(&terms)).unwrap();
+        assert_eq!(accepted_terms(&file, false).unwrap(), Some(terms));
+        std::fs::write(&file, b"cut").unwrap();
+        let e = accepted_terms(&file, false).unwrap_err().to_string();
+        assert!(e.contains("--accept-terms"), "{e}");
+        assert_eq!(accepted_terms(&file, true).unwrap(), None);
+        std::fs::remove_file(&file).unwrap();
     }
     #[test]
     fn work_for_another_lane_or_network_is_refused() {

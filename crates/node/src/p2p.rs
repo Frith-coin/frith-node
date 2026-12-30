@@ -205,14 +205,12 @@ impl Known {
     fn reached(&self) -> bool {
         self.since != 0
     }
-}
-/// Book entries as saved before reach times were kept.
-#[derive(Deserialize, Serialize)]
-struct Earlier {
-    addr: PeerAddr,
-    source: Hash,
-    reached: bool,
-    failures: u32,
+    /// Whether this peer may be entered anew at another address where it answered. Anyone
+    /// can claim to be a peer and pass its traffic on, so one that still answers here, or
+    /// a seed not tried enough, stays.
+    fn gives_way(&self) -> bool {
+        self.failures >= UNSETTLED_AFTER || (!self.reached() && self.source != Hash::ZERO)
+    }
 }
 /// Persistent address book, so a node can rejoin after its bootstrap peers disappear.
 ///
@@ -237,25 +235,17 @@ struct Book {
 impl Book {
     fn load(file: Option<PathBuf>) -> Self {
         let read = file.as_ref().and_then(|f| std::fs::read(f).ok());
-        let list: Vec<Known> = read
-            .as_deref()
-            .and_then(|b| {
-                decode::<Vec<Known>>(b).or_else(|| {
-                    let old: Vec<Earlier> = decode(b)?;
-                    let now = unix_time();
-                    let to = |e: Earlier| Known {
-                        addr: e.addr,
-                        source: e.source,
-                        since: if e.reached { now } else { 0 },
-                        failures: e.failures,
-                    };
-                    Some(old.into_iter().map(to).collect())
-                })
-            })
-            .unwrap_or_default();
-        let entries = list.into_iter().take(MAX_BOOK);
+        let list: Option<Vec<Known>> = read.as_deref().and_then(decode);
+        let now = unix_time();
+        let entries = list.into_iter().flatten().take(MAX_BOOK).map(|mut k| {
+            // Books saved before reach times were kept hold a yes there, which reads as 1.
+            if k.since == 1 {
+                k.since = now;
+            }
+            (k.addr.id, k)
+        });
         Self {
-            peers: entries.map(|k| (k.addr.id, k)).collect(),
+            peers: entries.collect(),
             file,
         }
     }
@@ -338,8 +328,11 @@ impl Book {
         self.peers.insert(known.addr.id, known);
         self.save();
     }
-    fn result(&mut self, id: &Hash, ok: bool, now: u64) {
-        if let Some(k) = self.peers.get_mut(id) {
+    /// Notes how dialing `addr` ended. Another address of a known peer says nothing about
+    /// the one kept here.
+    fn result(&mut self, addr: &PeerAddr, ok: bool, now: u64) {
+        let known = self.peers.get_mut(&addr.id);
+        if let Some(k) = known.filter(|k| k.addr == *addr) {
             if ok {
                 k.failures = 0;
                 if !k.reached() {
@@ -348,7 +341,7 @@ impl Book {
             } else {
                 k.failures = k.failures.saturating_add(1);
                 if !k.reached() && k.failures > 5 {
-                    self.peers.remove(id);
+                    self.peers.remove(&addr.id);
                 }
             }
             self.save();
@@ -356,10 +349,11 @@ impl Book {
     }
     /// Records an address this node has just reached itself.
     fn confirm(&mut self, addr: PeerAddr, source: Hash, now: u64) {
-        if self.peers.contains_key(&addr.id) {
-            self.result(&addr.id, true, now);
-            return;
-        }
+        match self.peers.get(&addr.id) {
+            Some(k) if k.addr == addr => return self.result(&addr, true, now),
+            Some(k) if !k.gives_way() => return,
+            _ => self.peers.remove(&addr.id),
+        };
         if source == announced() {
             self.trim_announced();
         }
@@ -961,13 +955,16 @@ impl Shared {
         }
     }
     /// Dials an address an inbound peer announced, and keeps it only if the right
-    /// identity answers there. False if every check is busy, to try again later.
+    /// identity answers there. False if every check is busy or the peer is still kept at
+    /// another address, to try again later.
     fn feel(self: &Arc<Self>, peer: &PeerAddr) -> bool {
-        let book = self.book.lock().expect("book");
-        let known = book.peers.get(&peer.id).is_some_and(Known::reached);
-        drop(book);
-        if known || !self.transport.allows(&peer.host) || peer.id == self.me.id() {
+        if !self.transport.allows(&peer.host) || peer.id == self.me.id() {
             return true;
+        }
+        match self.book.lock().expect("book").peers.get(&peer.id) {
+            Some(k) if k.addr == *peer && k.reached() => return true,
+            Some(k) if k.addr != *peer && !k.gives_way() => return false,
+            _ => {}
         }
         let Ok(permit) = self.feelers.clone().try_acquire_owned() else {
             return false;
@@ -1374,7 +1371,7 @@ async fn outbound(shared: &Arc<Shared>, peer: &PeerAddr) -> Result<channel::Pair
     }
 
     let mut book = shared.book.lock().expect("book");
-    book.result(&peer.id, link.is_ok(), unix_time());
+    book.result(peer, link.is_ok(), unix_time());
     link
 }
 
@@ -2404,14 +2401,55 @@ mod tests {
         // Honest peers that stop answering give up their place, one by one.
         for k in 0..100 {
             for _ in 0..UNSETTLED_AFTER {
-                book.result(&addr(k).id, false, 50_000);
+                book.result(&addr(k), false, 50_000);
             }
         }
         assert!(book.settled().is_disjoint(&honest));
     }
 
+    /// Someone who passes traffic on to a real peer can answer as that peer elsewhere.
+    #[test]
+    fn a_peer_moves_only_after_its_old_address_stops_answering() {
+        let mut book = Book::default();
+        let old = addr(1);
+        let new = PeerAddr {
+            port: 2,
+            ..old.clone()
+        };
+        book.add(old.clone(), Hash::ZERO);
+        book.confirm(new.clone(), announced(), 5);
+        assert_eq!(book.peers[&old.id].addr, old, "a seed not yet reached");
+        book.confirm(old.clone(), Hash::ZERO, 10);
+        for _ in 0..UNSETTLED_AFTER {
+            book.result(&new, false, 20);
+            book.confirm(new.clone(), announced(), 20);
+            assert!(book.settled().contains(&old.id));
+        }
+        for _ in 0..UNSETTLED_AFTER {
+            assert_eq!(book.peers[&old.id].addr, old);
+            book.result(&old, false, 30);
+            book.confirm(new.clone(), announced(), 30);
+        }
+        let k = &book.peers[&old.id];
+        assert_eq!((&k.addr, k.since, k.failures), (&new, 30, 0));
+        assert!(book.settled().is_empty(), "a claimed address never settles");
+        // An address only heard of gives way at once.
+        book.add(addr(2), Hash([1; 48]));
+        let moved = PeerAddr { port: 2, ..addr(2) };
+        book.confirm(moved.clone(), announced(), 40);
+        assert_eq!(book.peers[&moved.id].addr, moved);
+    }
+
     #[test]
     fn earlier_book_files_still_load() {
+        #[derive(Serialize)]
+        struct Earlier {
+            addr: PeerAddr,
+            source: Hash,
+            reached: bool,
+            failures: u32,
+        }
+        let before = unix_time();
         let dir = std::env::temp_dir().join(format!("frith-book-{}", random(u64::MAX)));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("peers.bin");
@@ -2426,7 +2464,12 @@ mod tests {
         std::fs::write(&file, encode(&old)).unwrap();
         let book = Book::load(Some(file));
         assert_eq!(book.peers.len(), 3);
-        assert_eq!(book.peers.values().filter(|k| k.reached()).count(), 2);
+        let reached = book.peers.values().filter(|k| k.reached());
+        assert_eq!(reached.clone().count(), 2);
+        assert!(
+            reached.clone().all(|k| k.since >= before),
+            "not as if in 1970"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

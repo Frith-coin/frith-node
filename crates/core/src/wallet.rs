@@ -37,6 +37,10 @@ pub enum Error {
     Proof,
     /// Exchange addresses take payments only from exchange wallets.
     NotForExchange,
+    /// Whom a payment signed elsewhere pays is not known here.
+    Recipients,
+    /// A plan in a format this version does not know.
+    Version,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -52,6 +56,10 @@ impl std::fmt::Display for Error {
             Error::Unknown => "the plan is not for this wallet or this network",
             Error::Proof => "the payment's proof could not be made",
             Error::NotForExchange => "exchanges accept deposits only from an exchange wallet",
+            Error::Recipients => {
+                "this wallet does not know whom that payment pays, so it cannot make it again"
+            }
+            Error::Version => "the plan is in the format of another version of the program",
         })
     }
 }
@@ -786,6 +794,31 @@ impl Wallet {
         }
         out
     }
+    /// The nullifiers of this wallet's notes that `r` spends.
+    pub fn nullifiers(&self, r: &Request) -> Vec<Hash> {
+        let spends = |o: &&Owned| r.inputs.iter().any(|p| p.position == o.position);
+        let notes = self.notes.iter().filter(spends);
+        notes.map(|o| o.nullifier).collect()
+    }
+    /// Whether `tx` can be `r` signed: both spend the same notes under the same root, at the
+    /// same fee, and return the same amount to this wallet. Whom `tx` pays is hidden.
+    pub fn fits(&self, r: &Request, tx: &Tx) -> bool {
+        let spends = self.nullifiers(r);
+        let whole = spends.len() == r.inputs.len();
+        if !whole || !spends.iter().all(|n| tx.nullifiers.contains(n)) {
+            return false;
+        }
+        let same = (tx.anchor, tx.fee, &tx.publish) == (r.anchor, r.fee, &r.publish);
+        let sealed = || tx.sealed.iter().zip(&tx.outputs);
+        let back = || sealed().filter_map(|(s, cm)| self.open(s, cm).map(|o| o.0.value));
+        let own = |a: &str| {
+            let owner = a.parse::<Address>().ok().map(|a| a.owner);
+            let mut mine = self.accounts.iter().map(|(k, _)| digest_bytes(&k.owner()));
+            mine.any(|o| Some(o) == owner)
+        };
+        let planned = r.outputs.iter().filter(|(a, _)| own(a)).map(|(_, v)| *v);
+        same && back().fold(0, u64::saturating_add) == planned.fold(0, u64::saturating_add)
+    }
     pub fn unspent(&self, spent: &dyn Fn(&Hash) -> bool) -> Vec<&Owned> {
         self.notes.iter().filter(|n| !spent(&n.nullifier)).collect()
     }
@@ -959,18 +992,30 @@ impl Wallet {
         }
         free.sort_by_key(|o| std::cmp::Reverse(o.note.value));
         let mut groups: std::collections::BTreeMap<u32, Vec<Hash>> = Default::default();
-        let mut held = 0u64;
-        for (i, o) in free.into_iter().enumerate() {
-            if held >= need {
-                break;
-            }
-            // Every piece after the second takes one more payment, and its fee, to join.
-            let cost = if i < 2 { 0 } else { fee };
-            held = held.saturating_add(o.note.value.saturating_sub(cost));
+        let (mut held, mut enough) = (0u64, false);
+        for o in free {
+            held = held.saturating_add(o.note.value);
             let group = groups.entry(o.origin.address).or_default();
             group.push(o.nullifier);
+            // The first round pairs the notes of each address and brings all to the main one.
+            // Every later payment takes away one piece, until two are left.
+            let (mut payments, mut pieces) = (0, 0usize);
+            for (address, notes) in &groups {
+                let pairs = notes.len().div_ceil(2);
+                pieces += pairs;
+                payments += if *address == 0 {
+                    notes.len() / 2
+                } else {
+                    pairs
+                };
+            }
+            payments += pieces.saturating_sub(2);
+            enough = held.saturating_sub(fee.saturating_mul(payments as u64)) >= need;
+            if enough {
+                break;
+            }
         }
-        if held < need {
+        if !enough {
             return Err(Error::Funds);
         }
         // A lone note stays where it is, unless another address holds it.
@@ -1083,7 +1128,7 @@ impl Wallet {
     /// the [`Wallet::recipients`] to a person before calling. A request whose anchor is not a real
     /// root makes a transaction every node rejects.
     pub fn sign_request(&self, p: &Params, r: &Request) -> Result<Tx, Error> {
-        if r.chain != p.chain_id() || r.version != REQUEST_VERSION {
+        if r.chain != p.chain_id() {
             return Err(Error::Unknown);
         }
         if !r.publish.is_empty() && r.publish != self.secrets.address()?.published() {
@@ -1094,16 +1139,18 @@ impl Wallet {
         tx.sign(&r.chain, &key).map_err(|_| Error::Proof)?;
         Ok(tx)
     }
-    /// The recipients of a request, without the change it pays back to this wallet.
+    /// The recipients of a request, without the change it pays back to this wallet. A request
+    /// this wallet may not sign is refused here, before a person looks at it.
     pub fn recipients(&self, r: &Request) -> Result<Vec<(Address, u64)>, Error> {
-        Self::recipients_of(&self.secrets, r)
-    }
-    pub(crate) fn recipients_of(s: &Secrets, r: &Request) -> Result<Vec<(Address, u64)>, Error> {
+        if r.version != REQUEST_VERSION {
+            return Err(Error::Version);
+        }
         if r.address >= MAX_ADDRESSES {
             return Err(Error::Unknown);
         }
         // Both parts of an address: with another key in it the change would still be ours,
         // but only the holder of that key could find it.
+        let s = &self.secrets;
         let own = [s.address()?, s.address_at(r.address)?];
         let mut out = vec![];
         for (i, (a, v)) in r.outputs.iter().enumerate() {
@@ -1112,6 +1159,7 @@ impl Wallet {
             match (i + 1 == r.outputs.len(), mine) {
                 (true, true) => {}
                 (true, false) => return Err(Error::Address),
+                _ if a.exchange && !s.is_exchange() => return Err(Error::NotForExchange),
                 _ => out.push((a, *v)),
             }
         }
@@ -1412,6 +1460,95 @@ mod tests {
         };
         assert_eq!(w.apart(&v, 100_000, fee).err(), Some(Error::Funds));
         assert_eq!(w.apart(&v, u64::MAX, fee).err(), Some(Error::Amount));
+    }
+
+    /// A plan to join counts every payment it takes, so what it promises is there at the end.
+    #[test]
+    fn joining_is_offered_only_if_its_fees_leave_enough() {
+        let p = Params::test([Hash::ZERO, Hash([1; 48]), Hash([2; 48])]);
+        let spent: &dyn Fn(&Hash) -> bool = &|_| false;
+        // What is left once `notes`, as (address, value), are joined into at most two pieces.
+        let left = |mut notes: Vec<(u32, u64)>, fee: u64| -> u64 {
+            for round in 0.. {
+                if round > 0 && notes.len() <= 2 {
+                    break;
+                }
+                let mut next = vec![];
+                for address in 0..4 {
+                    let own: Vec<u64> = notes
+                        .iter()
+                        .filter(|n| n.0 == address)
+                        .map(|n| n.1)
+                        .collect();
+                    next.extend(own.chunks(2).map(|c| match c {
+                        [lone] if address == 0 => (0, *lone),
+                        c => (0, c.iter().sum::<u64>() - fee),
+                    }));
+                }
+                notes = next;
+            }
+            notes.iter().map(|n| n.1).sum()
+        };
+        let fee = 10;
+        for places in [vec![0; 9], vec![0, 1, 2, 3, 0, 1, 2, 3, 0], vec![1; 9]] {
+            for count in 3..=places.len() {
+                let values = vec![1_000; count];
+                let (mut w, tree) = holding(&p, Secrets::generate(), &values);
+                for (n, place) in w.notes.iter_mut().zip(&places) {
+                    n.origin.address = *place;
+                }
+                let v = View {
+                    params: &p,
+                    tree: &tree,
+                    spent,
+                };
+                let notes = places.iter().zip(&values).map(|(a, v)| (*a, *v)).collect();
+                let most = left(notes, fee) - fee;
+                assert!(w.apart(&v, most, fee).is_ok(), "{places:?} {count}");
+                let over = w.apart(&v, most + 1, fee).err();
+                assert_eq!(over, Some(Error::Funds), "{places:?} {count}");
+            }
+        }
+    }
+
+    /// An ordinary wallet signs no plan that pays an exchange. A changed program could, and
+    /// the exchange sees that the mark of an exchange wallet is missing.
+    #[test]
+    fn only_an_exchange_wallet_signs_a_plan_for_an_exchange() {
+        let p = Params::test([Hash::ZERO, Hash([1; 48]), Hash([2; 48])]);
+        let shop = Secrets::generate();
+        let deposit = Address {
+            exchange: true,
+            reference: Some(*b"order-42"),
+            ..shop.address().unwrap()
+        };
+        let friend = Secrets::generate().address().unwrap();
+        for kind in [Kind::Ordinary, Kind::Exchange] {
+            let marked = kind == Kind::Exchange;
+            let (w, tree) = holding(&p, Secrets::generate_as(kind, ""), &[1_000]);
+            let v = View {
+                params: &p,
+                tree: &tree,
+                spent: &|_| false,
+            };
+            let mut plan = w.pay_request(&v, &[(friend.clone(), 300)], 10).unwrap();
+            plan.outputs[0].0 = deposit.to_string();
+            let refused = (!marked).then_some(Error::NotForExchange);
+            assert_eq!(w.recipients(&plan).err(), refused);
+            assert_eq!(w.sign_request(&p, &plan).err(), refused);
+            let (tx, _) = w.prove_request(&p, &plan).unwrap();
+            assert!(w.fits(&plan, &tx));
+            let leaves: Vec<Digest> = tx.outputs.iter().filter_map(digest).collect();
+            let mut block = Block::genesis(&p, Hash::ZERO);
+            block.txs.push(tx);
+            let mut reader = Wallet::new(shop.clone(), &p).unwrap();
+            reader.scan_leaves(&p, &block, &leaves, 0);
+            let from = &reader.notes[0].origin;
+            let owner = w.secrets.address().unwrap().owner;
+            assert_eq!((from.sender, from.exchange_wallet), (Some(owner), marked));
+            plan.version += 1;
+            assert_eq!(w.recipients(&plan).err(), Some(Error::Version));
+        }
     }
 
     /// Paid again, a payment spends the same notes whatever else the wallet holds, so nobody

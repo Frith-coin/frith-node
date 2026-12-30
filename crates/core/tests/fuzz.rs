@@ -2,7 +2,8 @@
 //!
 //! The default run is short. For a longer campaign:
 //! `FRITH_FUZZ_ROUNDS=200000 FRITH_FUZZ_SEED=7 cargo test --release -p frith-core --test fuzz`
-//! A failure prints the seed and round, which replay it exactly.
+//! The payment and block it alters hold fresh keys each time, so a failure saves the input
+//! that caused it. `FRITH_FUZZ_INPUT=FILE` gives that to the same reader again.
 use frith_core::{
     Hash,
     chain::{Accepted, Chain},
@@ -21,7 +22,7 @@ fn setting(name: &str, default: u64) -> u64 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
-/// Deterministic byte stream, so any failure can be replayed from its seed.
+/// Deterministic byte stream: one seed always makes the same choices.
 struct Stream {
     seed: u64,
     counter: u64,
@@ -136,65 +137,88 @@ fn sample() -> (Chain, Tx, Block) {
     (c, second, block)
 }
 
+/// Gives `input`, altered from `original`, to one reader: of transactions, blocks, headers,
+/// addresses, or all but the last for bytes that were never any of them.
+fn feed(chain: &mut Chain, kind: u8, input: &[u8], original: &[u8]) {
+    match kind {
+        0..=2 if input == original => {}
+        0 => {
+            if let Some(t) = decode::<Tx>(input) {
+                // Anything that still decodes must be refused, or be the same payment.
+                assert!(
+                    chain.check_tx(&t).is_err() || encode(&t) == original,
+                    "mutated transaction accepted"
+                );
+            }
+        }
+        1 => {
+            let r = chain.accept_bytes(input, NOW);
+            assert!(
+                !matches!(r, Ok(Accepted::Best { .. })),
+                "mutated block became the tip"
+            );
+        }
+        2 => {
+            let _ = decode::<Header>(input).map(|h| h.id());
+        }
+        3 => {
+            let text = input.iter().filter(|b| b.is_ascii());
+            let text: String = text.map(|b| char::from(*b)).collect();
+            assert!(
+                text.as_bytes() == original || text.parse::<Address>().is_err(),
+                "mutated address parsed"
+            );
+        }
+        _ => {
+            assert!(decode::<Tx>(input).is_none_or(|t| chain.check_tx(&t).is_err()));
+            let _ = decode::<Block>(input);
+            assert!(chain.accept_bytes(input, NOW).is_err());
+        }
+    }
+}
+
 #[test]
 fn mutated_inputs_never_panic_or_change_state() {
     let seed = setting("FRITH_FUZZ_SEED", 1);
     let rounds = setting("FRITH_FUZZ_ROUNDS", 1_500);
     let (mut chain, tx, block) = sample();
+    if let Ok(file) = std::env::var("FRITH_FUZZ_INPUT") {
+        let saved = std::fs::read(file).unwrap();
+        let (kind, input) = saved.split_first().expect("a saved input");
+        return feed(&mut chain, *kind, input, &[]);
+    }
     let (tx_bytes, block_bytes) = (encode(&tx), encode(&block));
     let header_bytes = encode(&block.header);
     let address = Secrets::generate().address().unwrap().to_string();
     let state = (chain.tip(), chain.state.issued(), chain.height());
     let mut s = Stream::new(seed);
     for round in 0..rounds {
-        let context = format!("seed {seed} round {round}");
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            match round % 5 {
-                0 => {
-                    let bytes = s.mutate(&tx_bytes);
-                    if let Some(t) = decode::<Tx>(&bytes)
-                        && bytes != tx_bytes
-                    {
-                        // Anything that still decodes must be refused, or be the same payment.
-                        let checked = chain.check_tx(&t);
-                        assert!(
-                            checked.is_err() || encode(&t) == tx_bytes,
-                            "mutated transaction accepted"
-                        );
-                    }
-                }
-                1 => {
-                    let bytes = s.mutate(&block_bytes);
-                    if bytes != block_bytes {
-                        let r = chain.accept_bytes(&bytes, NOW);
-                        assert!(
-                            !matches!(r, Ok(Accepted::Best { .. })),
-                            "mutated block became the tip"
-                        );
-                    }
-                }
-                2 => {
-                    let bytes = s.mutate(&header_bytes);
-                    let _ = decode::<Header>(&bytes).map(|h| h.id());
-                }
-                3 => {
-                    let mut text = s.mutate(address.as_bytes());
-                    text.retain(|b| b.is_ascii());
-                    let text = String::from_utf8(text).expect("ascii");
-                    if text != address {
-                        assert!(text.parse::<Address>().is_err(), "mutated address parsed");
-                    }
-                }
-                _ => {
-                    let len = s.below(512);
-                    let junk = s.bytes(len);
-                    assert!(decode::<Tx>(&junk).is_none_or(|t| chain.check_tx(&t).is_err()));
-                    let _ = decode::<Block>(&junk);
-                    assert!(chain.accept_bytes(&junk, NOW).is_err());
-                }
+        let kind = (round % 5) as u8;
+        let original = match kind {
+            0 => &tx_bytes[..],
+            1 => &block_bytes,
+            2 => &header_bytes,
+            3 => address.as_bytes(),
+            _ => &[],
+        };
+        let input = match kind {
+            0..=3 => s.mutate(original),
+            _ => {
+                let len = s.below(512);
+                s.bytes(len)
             }
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            feed(&mut chain, kind, &input, original)
         }));
-        assert!(outcome.is_ok(), "panic at {context}");
+        if outcome.is_err() {
+            let file = std::env::temp_dir().join(format!("frith-fuzz-{seed}-{round}.bin"));
+            let saved = std::fs::write(&file, [&[kind], &input[..]].concat());
+            panic!(
+                "failed at seed {seed} round {round}; input in {}: {saved:?}",
+                file.display()
+            );
+        }
     }
     assert_eq!(
         (chain.tip(), chain.state.issued(), chain.height()),

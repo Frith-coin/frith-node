@@ -13,6 +13,9 @@
 | Minimum fee | 0.001 coin per transaction |
 | Mining rewards | Spendable after 100 blocks |
 
+**After the last reward.** Block 5,490,000, about January 2100, is the last with a new reward.
+From then on a block pays its miner the fees of its payments, and a block without any pays nobody.
+
 **The founders' coins.** Each of the three gets a 48th of their share every 6,261 blocks, about
 a month, for 4 years. The amounts and heights are written in the code
 (`crates/core/src/params.rs`), and the three wallets in the network file, `network.txt`. Both
@@ -50,7 +53,8 @@ it is needed. Each step costs the network fee.
 **When a payment is final.** Undoing a payment means redoing the work of every block above it. A
 wallet adds up what miners earned for those blocks and calls the payment final when that is twice
 its amount, and never before 10 blocks. A payment of 5 coins needs 10 blocks, one of 94 coins
-about 20. Blocks found while little is being mined count for less.
+about 20. Blocks found while little is being mined count for less. After the last reward each
+block counts for the usual fees of recent blocks.
 
 If a competing branch of 3 or more blocks appears, payments above the point where it splits off
 are not final until it has been gone for 6 hours. A branch counts only if it has at least half
@@ -174,7 +178,7 @@ different rules do not accept each other's blocks.
 A wallet is one file, encrypted with its password (Argon2id, PBKDF2, AES-256-GCM). The 36
 words restore it from the chain. They stand for 384 random bits and follow BIP-39, extended from
 24 words. A passphrase can be added to them. The wallet then needs both, and nothing reminds you
-of a forgotten one.
+of a forgotten one. Its accents may be typed as one character or two; both give the same wallet.
 
 Signed payments do not expire. A node drops one that no block took within 72 blocks, and the
 wallet can then spend those coins again.

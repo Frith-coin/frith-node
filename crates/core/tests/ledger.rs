@@ -99,6 +99,31 @@ fn supply_schedule_never_exceeds_the_cap() {
     assert_eq!(CAP, 22_000_000 * COIN);
 }
 
+/// Once rewards have ended, a block pays its fees, and one without fees pays nobody. While
+/// there is a reward, a block that pays nobody is refused.
+#[test]
+fn blocks_go_on_after_the_last_reward() {
+    let (p, _) = params();
+    let mut c = Chain::memory(Params {
+        halving: 2,
+        eras: 1,
+        ..p
+    })
+    .unwrap();
+    let miner = Hash([4; 48]);
+    let nobody = c.template(0, &[], next_time(&c), &|_| vec![]);
+    assert!(matches!(nobody, Err(Error::State(Invalid::Reward))));
+    for height in 1..=5 {
+        let b = mine(&mut c, miner, &[]);
+        assert_eq!(b.payouts.is_empty(), height > 2, "height {height}");
+    }
+    let mut b = template(&mut c, miner, &[]).unwrap();
+    b.payouts = vec![(miner, 1)];
+    b.header.body = b.body_hash();
+    solve(&c.params().clone(), &c.next_seed(), &mut b);
+    assert!(c.accept(&b, NOW).is_err() && c.height() == 5);
+}
+
 /// The founders' coins unlock in 48 even monthly parts, the last four years in, and each
 /// part goes to its own founder.
 #[test]

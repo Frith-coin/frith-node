@@ -8,6 +8,7 @@
 //! The words of an exchange wallet carry the same check with every bit flipped. So the words
 //! alone say which kind of wallet they are, both kinds come from different seeds, and a
 //! BIP-39 program refuses an exchange wallet's words instead of opening an empty wallet.
+use icu_normalizer::ComposingNormalizerBorrowed;
 use sha2::{Digest, Sha256, Sha512};
 use std::sync::OnceLock;
 
@@ -118,9 +119,12 @@ fn seed_of(words: &str, passphrase: &str) -> [u8; 64] {
     out
 }
 
-/// The BIP-39 seed of these words, with an optional passphrase.
+/// The BIP-39 seed of these words, with an optional passphrase. An accented letter can be
+/// typed as one character or as a letter and its accent, so the passphrase is first brought
+/// to one form. That is NFC, what nearly every keyboard gives; BIP-39 itself uses NFKD.
 pub fn seed(entropy: &Entropy, exchange: bool, passphrase: &str) -> [u8; 64] {
-    seed_of(&to_words(entropy, exchange).join(" "), passphrase)
+    let passphrase = ComposingNormalizerBorrowed::new_nfc().normalize(passphrase);
+    seed_of(&to_words(entropy, exchange).join(" "), &passphrase)
 }
 
 #[cfg(test)]
@@ -184,6 +188,18 @@ mod tests {
                 .collect();
             assert_eq!(from_words(&typed.join("\n")), Ok((e, exchange)));
         }
+    }
+    #[test]
+    fn a_passphrase_is_the_same_however_its_accents_are_typed() {
+        let seed = |p: &str| seed(&[7; 48], false, p);
+        assert_eq!(seed("caf\u{e9} 1"), seed("cafe\u{301} 1"));
+        assert_ne!(seed("caf\u{e9} 1"), seed("cafe 1"));
+        // Typed as one character it is used as it stands, as before this rule.
+        let words = to_words(&[7; 48], false).join(" ");
+        assert_eq!(
+            seed("caf\u{e9} \u{fb01}"),
+            seed_of(&words, "caf\u{e9} \u{fb01}")
+        );
     }
     #[test]
     fn mistakes_are_caught() {

@@ -162,6 +162,10 @@ fn samples(block: &[u8]) -> Vec<Message> {
         Message::Peers((0..3).map(addr).collect()),
         Message::Adverts(vec![bytes(1, 50), bytes(2, 50)]),
         Message::Advert(bytes(3, 100)),
+        Message::GetBatch((0..10).map(h).collect()),
+        Message::Compact(bytes(4, 100)),
+        Message::GetBlockTxs(h(6), vec![0, 1, 2]),
+        Message::BlockTxs(h(7), vec![bytes(5, 50), bytes(6, 50)]),
     ]
 }
 
@@ -185,7 +189,9 @@ fn cases(block: &[u8], live: Hash) -> Vec<Case> {
             made += 1;
         }
     }
-    for kind in 18u8..=255 {
+    // The last kind there is.
+    let last = encode(&Message::Noise)[0];
+    for kind in last + 1..=255 {
         let mut b = vec![kind];
         if kind >= 0x80 {
             b.push(1);

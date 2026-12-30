@@ -41,8 +41,9 @@ The message types and checks are in `crates/node/src/mining.rs`, the public pool
 | Pool | `Accepted([{ job, block, credited }])` | At once after every `Shares`, before checking it: the shares counted since the last answer. `block` if one was a block that joined the best chain; under PPS+, `credited` is the owner's total earnings including that share |
 | Pool | `Found { job, nonce, seq }` | PPS+: the pool found a block, solved by `nonce` on `job`; `seq` numbers the payment it made |
 
-`Shares` and `Accepted` are padded to 400 bytes (`mining::beat_size`), so the connection
-shows a steady beat of equal messages whatever the worker's speed. A found block waits one second on
+`Shares` and `Accepted` are padded in steps of 400 bytes (`mining::beat_size`), so the
+connection shows a steady beat of equal messages at any usual speed: only a worker that finds
+about twenty shares in two seconds sends a longer one. A found block waits one second on
 average for the next beat, about 0.2% of a seven-minute block.
 
 ## What the worker enforces
@@ -50,9 +51,10 @@ average for the next beat, about 0.2% of a seven-minute block.
 On `Welcome` (`SignedPolicy::check`, `Worker::run`):
 
 - the policy is signed by the pool identity the worker dialed, for this network;
-- the policy is well formed (valid terms, `from` before `until`, at most a year apart) and in
-  force now (from `from`, allowing 10 minutes of clock skew, until `until`); `from` marks
-  when this version began, and pools re-sign with a later `until` as it nears;
+- the policy is well formed (valid terms, `from` before `until`) and in force now, allowing 10
+  minutes of clock skew at both ends. `from` marks when this version began and may be any time
+  ago; `until` is at most 14 days ahead. Pools sign for 7 days and re-sign with a later `until`
+  as it nears;
 - the version is not older than the highest version this worker has seen from the pool;
 - the fee is at most the worker's own maximum, `--max-fee`.
 
@@ -75,14 +77,18 @@ On every `Job` (`check_job`):
 - the share target is the block target made easier by the agreed `ease`;
 - the job states a target for each of the three lanes, its own exactly as in its header;
 - PPLNS: the payouts are exactly `split(terms, weights, reward)`: the fee, then the rest by
-  share weight, with rounding going to the largest miner, never to the operator; once the
-  worker has had a share accepted, its own key is among the weights;
+  share weight; what rounding leaves over goes to the miner with the largest payout, the last
+  listed among equals. The operator is not favoured: it gets this only where it mines itself
+  and is that miner. `reward` is at least the subsidy. Once the worker has had a share
+  accepted, its own key is among the weights;
 - solo: the payouts are exactly the worker's own key and the fee, `split(terms, [(own key, 1)],
   reward)`, and `reward` is at least the subsidy;
 - PPS+: the payouts are exactly `split_pps(terms, owed, weights, subsidy, reward)`: each
   listed balance in full when the subsidy covers them all, otherwise in proportion, the rest
   carried to later blocks; leftover subsidy to the operator; fees by share weight as in
-  PPLNS; one payout per owner. No balance may exceed the owner's stated earnings.
+  PPLNS; one payout per owner. No balance may exceed the owner's stated earnings. While blocks
+  have a subsidy, a share must be worth at least the smallest unit, so an `ease` that makes
+  every share worth nothing is refused.
 
 A job that fails any check ends the connection before any hashing.
 
@@ -112,20 +118,27 @@ lost.
   refuse nonces outside it. The 40 free bits last a miner of 50 billion hashes per second
   one 20-second job.
 - Do not retire recent jobs because someone joins: anyone can join, and workers would lose
-  their shares. Making new jobs for newcomers at most every 3 seconds is enough. A worker's
-  first job must list its owner, or the worker takes an old balance for an unproved payment.
+  their shares. Making new jobs for newcomers at most every 3 seconds is enough.
+- PPLNS and PPS+: list the owner of every connected worker in the `weights` of every job, with
+  a weight of 1 when it has no share in the window. Under PPS+ list it in `credited` too, and
+  in `owed` while it has a balance. A worker ends the connection over a job that leaves its
+  owner out after a share was accepted, and takes an old balance missing from its first job for
+  an unproved payment.
 - Build templates with the node's `ledger.template(lane, payouts)` using `split` or
   `split_pps`, and submit solved blocks with `submit_block`.
 - PPS+: credit each share as it is accepted; after a block becomes the best chain, count
   its `pps_paid` part as paid, number it, and send `Found` to every worker; credit back a
   block that is later orphaned, and count it again if its branch wins after all. Balances in jobs must reflect exactly the payments numbered
   up to `settled`.
-- Refuse long messages from miners. A `Shares` message is about 1 KB at most, so
-  `Receiver::receive_up_to` with a small limit keeps strangers from filling the pool's memory.
+- Refuse long messages from miners. The longest `Shares` message, 64 shares, is 1,282 bytes
+  and is sent as 1,600, so `Receiver::receive_up_to` with a limit of a few KB keeps strangers
+  from filling the pool's memory.
 - Solo: give every connection a job of its own. A block's payouts change only the body hash in
   its header, so one template per lane serves every miner.
-- Count each share's weight (`pow::weight` of the share target) over the last `window`
-  shares, and refuse repeated shares.
+- Count each share's weight over the last `window` shares, and refuse repeated shares. The
+  weight is `mining::share_weight`: the chance that the share is a block. Hashes cannot be
+  compared between lanes, since a graphics card makes far more of them than a processor for
+  the same part of a block.
 
 ## One pool, many servers
 A pool is its identity, not an address. Every server that holds the pool's `pool.seed` can

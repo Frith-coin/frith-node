@@ -1553,6 +1553,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hkdf",
  "hmac 0.13.0",
+ "icu_normalizer",
  "num-bigint 0.5.1",
  "pbkdf2",
  "postcard",
